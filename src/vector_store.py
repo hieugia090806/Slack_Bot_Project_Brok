@@ -1,419 +1,489 @@
-# SUMMARY: Manages vector storage with a live-document-only in-memory fallback.
-"""MemTrust-inspired Layer 3 storage for chunks and provenance metadata.
-
-PostgreSQL is used when ``DATABASE_URL`` is set. Hybrid retrieval is delegated
-to ``public.match_documents_hybrid`` with authorized space keys. For local use
-without a database URL, an in-memory store and deterministic feature-hash
-embeddings keep the RAG path usable without additional services.
-"""
-
+"""Repository for the normalized Confluence knowledge schema."""
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import os
-import re
 from threading import RLock
 from typing import Any
 
-try:
-    from src.embedding import VECTOR_DIMENSIONS, generate_embeddings
-except ModuleNotFoundError:  # Supports direct execution of src/ingestion.py.
-    from embedding import VECTOR_DIMENSIONS, generate_embeddings
+from src.db import StoreUnavailableError, cursor
+from src.embedding import EMBEDDING_MODEL, VECTOR_DIMENSIONS, generate_embeddings
 
 logger = logging.getLogger(__name__)
 
-EMBEDDING_MODEL = "gemini-embedding-001"
+
+def _vector_literal(values: list[float]) -> str:
+    """Validate and serialize one embedding for pgvector."""
+    if len(values) != VECTOR_DIMENSIONS:
+        raise ValueError(f"Embedding must contain exactly {VECTOR_DIMENSIONS} floats")
+    return "[" + ",".join(str(float(value)) for value in values) + "]"
 
 
-def _title_match_boost(query_text: str, title: str) -> float:
-    """Give exact or strong title matches a small, backend-independent lift."""
-    stop_words = {"a", "an", "and", "are", "for", "in", "is", "of", "the", "to", "what", "who"}
-    query_terms = set(re.findall(r"[a-z0-9]+", query_text.lower())) - stop_words
-    title_terms = set(re.findall(r"[a-z0-9]+", str(title).lower()))
-    if not query_terms or not title_terms:
-        return 0.0
-    overlap = len(query_terms & title_terms) / len(query_terms)
-    if overlap >= 0.3:
-        return 0.5
-    if overlap >= 0.2:
-        return 0.25
-    return 0.0
+def _json(value: dict[str, Any]):
+    """Wrap a mapping for psycopg2 JSONB adaptation."""
+    from psycopg2.extras import Json
 
-
-def _local_embedding(text: str) -> list[float]:
-    """Compatibility helper backed by the shared embedding module."""
-    return generate_embeddings([text])[0]
-
-
-def _embed(texts: list[str]) -> list[list[float]]:
-    """Use the shared local-or-remote Layer 2 embedding pipeline."""
-    return generate_embeddings(texts)
-
-
-def _validate_chunks(chunks: list[dict[str, Any]]) -> None:
-    """Reject malformed chunk records before opening a database transaction."""
-    for index, chunk in enumerate(chunks):
-        if not isinstance(chunk, dict) or not isinstance(chunk.get("content"), str):
-            raise ValueError(f"Chunk {index} must contain string content")
-        if not isinstance(chunk.get("metadata", {}), dict):
-            raise ValueError(f"Chunk {index} metadata must be a dictionary")
+    return Json(value)
 
 
 class InMemoryVectorStore:
-    """Thread-safe, process-local vector store used when DATABASE_URL is absent."""
+    """Small process-local store available only by explicit development opt-in."""
 
     def __init__(self) -> None:
-        self._documents: dict[str, dict[str, Any]] = {}
+        self.rows: list[dict[str, Any]] = []
         self._lock = RLock()
 
     @property
     def document_count(self) -> int:
+        """Return the number of indexed local chunks."""
         with self._lock:
-            return len(self._documents)
+            return len(self.rows)
 
     def add_documents(self, chunks: list[dict[str, Any]]) -> int:
-        """Insert or replace chunks by id and return the number accepted."""
-        chunks = [chunk for chunk in chunks if isinstance(chunk, dict) and isinstance(chunk.get("content"), str) and chunk["content"].strip()]
-        if not chunks:
-            return 0
-        _validate_chunks(chunks)
-        vectors = _embed([chunk["content"] for chunk in chunks])
+        """Append chunks to the local development store."""
         with self._lock:
-            for index, (chunk, vector) in enumerate(zip(chunks, vectors)):
-                chunk_id = str(chunk.get("id") or hashlib.sha256(
-                    f"{chunk['content']}:{index}".encode("utf-8")
-                ).hexdigest())
-                self._documents[chunk_id] = {
-                    "content": chunk["content"],
-                    "metadata": dict(chunk.get("metadata", {})),
-                    "embedding": vector,
-                }
+            self.rows.extend(chunks)
         return len(chunks)
 
     def sync_space_documents(self, chunks: list[dict[str, Any]], space_key: str) -> int:
-        """Replace one space's local snapshot after a complete source fetch."""
-        chunks = [chunk for chunk in chunks if isinstance(chunk, dict) and isinstance(chunk.get("content"), str) and chunk["content"].strip()]
-        _validate_chunks(chunks)
-        vectors = _embed([chunk["content"] for chunk in chunks])
-        replacements = {}
-        for index, (chunk, vector) in enumerate(zip(chunks, vectors)):
-            chunk_id = str(chunk.get("id") or hashlib.sha256(f"{chunk['content']}:{index}".encode("utf-8")).hexdigest())
-            replacements[chunk_id] = {"content": chunk["content"], "metadata": dict(chunk.get("metadata", {})), "embedding": vector}
+        """Replace local chunks for one space."""
         with self._lock:
-            self._documents = {
-                chunk_id: document for chunk_id, document in self._documents.items()
-                if document["metadata"].get("space_key") != space_key
-            }
-            self._documents.update(replacements)
-        return len(replacements)
+            self.rows = [row for row in self.rows if row.get("metadata", {}).get("space_key") != space_key]
+            self.rows.extend(chunks)
+        return len(chunks)
 
-    def search(
-        self, query_text: str, top_k: int = 7, allowed_spaces: list[str] | None = None
-    ) -> list[dict[str, Any]]:
-        """Return the most cosine-similar chunks with a higher-is-better score."""
-        if top_k <= 0 or not query_text.strip():
+    def search(self, query_text: str, top_k: int = 7, allowed_spaces: list[str] | None = None) -> list[dict[str, Any]]:
+        """Return local cosine-ranked chunks restricted to allowed spaces."""
+        if not allowed_spaces:
             return []
-        if allowed_spaces is not None and not allowed_spaces:
-            return []
-        normalized = re.sub(r"[^a-z\s]", "", query_text.lower()).strip()
-        if re.fullmatch(r"(?:hello|hi|hey|good morning|good afternoon|good evening)(?: brok)?", normalized):
-            return [{
-                "content": "Hello! I'm Brok, your Katalon knowledge assistant. Ask me a question about the indexed documents and I'll help you find an answer.",
-                "metadata": {"title": "Brok Assistant", "source": "Brok", "url": ""},
-                "score": 1.0,
-            }]
-        query_vector = _embed([query_text])[0]
+        query_vector = generate_embeddings([query_text], "RETRIEVAL_QUERY")[0]
+        matches = []
         with self._lock:
-            documents = list(self._documents.values())
-        results = []
-        for document in documents:
-            if allowed_spaces is not None and document["metadata"].get("space_key") not in allowed_spaces:
+            rows = list(self.rows)
+        for row in rows:
+            metadata = row.get("metadata", {})
+            if metadata.get("space_key") not in allowed_spaces:
                 continue
-            score = sum(a * b for a, b in zip(query_vector, document["embedding"]))
-            score += _title_match_boost(query_text, document["metadata"].get("title", ""))
-            results.append({"content": document["content"], "metadata": document["metadata"], "score": score})
-        results.sort(key=lambda result: result["score"], reverse=True)
-        return results[:top_k]
+            vector = row.get("embedding")
+            if vector is None:
+                vector = generate_embeddings([row["content"]], "RETRIEVAL_DOCUMENT")[0]
+            score = sum(left * right for left, right in zip(query_vector, vector))
+            matches.append({"content": row["content"], "metadata": metadata, "score": score})
+        return sorted(matches, key=lambda match: match["score"], reverse=True)[:top_k]
 
 
 class PostgresVectorStore:
-    """PostgreSQL-backed vector store using psycopg2 and the pgvector extension."""
+    """PostgreSQL repository using parameterized SQL and normalized identifiers."""
 
-    def __init__(self, database_url: str) -> None:
-        self.database_url = database_url
-        self._lock = RLock()
-        try:
-            import psycopg2
-        except ImportError as exc:
-            raise RuntimeError("PostgreSQL vector storage requires psycopg2") from exc
-        self._psycopg2 = psycopg2
-        self._initialize()
-
-    def _connect(self):
-        connection = self._psycopg2.connect(self.database_url)
-        return connection
+    def __init__(self, database_url: str | None = None) -> None:
+        self.database_url = database_url or os.getenv("DATABASE_URL")
 
     @property
     def document_count(self) -> int:
-        """Return the number of chunks currently persisted in the table."""
-        with self._connect() as connection:
-            with connection.cursor() as cursor:
-                cursor.execute("SELECT COUNT(*) FROM public.document_chunks")
-                row = cursor.fetchone()
-                return int(row[0]) if row else 0
+        """Return the persisted chunk count."""
+        with cursor() as cur:
+            cur.execute("SELECT count(*) AS n FROM public.document_chunks")
+            return int(cur.fetchone()["n"])
 
-    def _initialize(self) -> None:
-        """Ensure pgvector and the expected chunk table exist."""
-        with self._connect() as connection:
-            with connection.cursor() as cursor:
-                cursor.execute("CREATE EXTENSION IF NOT EXISTS vector")
-                cursor.execute(
-                    f"""CREATE TABLE IF NOT EXISTS document_chunks (
-                        id TEXT PRIMARY KEY,
-                        content TEXT NOT NULL,
-                        metadata JSONB NOT NULL DEFAULT '{{}}'::jsonb,
-                        embedding vector({VECTOR_DIMENSIONS}) NOT NULL
-                    )"""
-                )
+    def upsert_source(self, provider: str, space_key: str, base_url: str):
+        """Create or update a knowledge source and return its ID."""
+        with cursor() as cur:
+            cur.execute(
+                "INSERT INTO public.knowledge_sources(provider,space_key,base_url) VALUES(%s,%s,%s) "
+                "ON CONFLICT(provider,space_key) DO UPDATE SET base_url=EXCLUDED.base_url "
+                "RETURNING source_id", (provider, space_key, base_url),
+            )
+            return cur.fetchone()["source_id"]
 
-    def add_documents(self, chunks: list[dict[str, Any]]) -> int:
-        """Upsert chunks and embeddings in one transaction; return inserted count."""
-        chunks = [chunk for chunk in chunks if isinstance(chunk, dict) and isinstance(chunk.get("content"), str) and chunk["content"].strip()]
-        if not chunks:
-            return 0
-        _validate_chunks(chunks)
-        vectors = _embed([chunk["content"] for chunk in chunks])
-        from psycopg2.extras import Json
+    def list_sources(self) -> list[dict[str, Any]]:
+        """List all indexed sources."""
+        with cursor() as cur:
+            cur.execute("SELECT * FROM public.knowledge_sources ORDER BY provider,space_key")
+            return cur.fetchall()
+
+    def update_source_sync(self, source_id, last_synced_at, watermark: str | None) -> None:
+        """Store successful sync freshness and source watermark."""
+        with cursor() as cur:
+            cur.execute(
+                "UPDATE public.knowledge_sources SET last_synced_at=%s,sync_watermark=%s WHERE source_id=%s",
+                (last_synced_at, watermark, source_id),
+            )
+
+    def enqueue_embedding_job(self, source_id, external_doc_id: str, payload: dict[str, Any], not_before=None) -> None:
+        """Persist locally chunked work without changing the currently indexed document."""
+        with cursor() as cur:
+            cur.execute(
+                "INSERT INTO public.embedding_jobs(source_id,external_doc_id,payload,status,next_attempt_at) "
+                "VALUES(%s,%s,%s::jsonb,'pending_embedding',COALESCE(%s,now())) "
+                "ON CONFLICT(source_id,external_doc_id) DO UPDATE SET payload=EXCLUDED.payload, "
+                "status='pending_embedding',next_attempt_at=EXCLUDED.next_attempt_at,last_error=NULL,lease_until=NULL,updated_at=now() "
+                "WHERE public.embedding_jobs.payload->>'content_hash' IS DISTINCT FROM EXCLUDED.payload->>'content_hash' "
+                "OR public.embedding_jobs.status IN ('failed','pending_embedding')",
+                (source_id, external_doc_id, json.dumps(payload, default=str), not_before),
+            )
+
+    def claim_embedding_job(self, lease_token: str, lease_seconds: int = 240) -> dict[str, Any] | None:
+        """Atomically claim one eligible job under a unique owner token."""
+        with cursor() as cur:
+            cur.execute(
+                "UPDATE public.embedding_worker_state SET lease_until=now()+(%s * interval '1 second'), "
+                "lease_token=%s,last_worker_started_at=now(),last_worker_status='running' WHERE singleton=true "
+                "AND (lease_until IS NULL OR lease_until<now()) AND global_next_eligible_at<=now() RETURNING singleton",
+                (lease_seconds, lease_token),
+            )
+            if not cur.fetchone():
+                return None
+            cur.execute(
+                "WITH candidate AS (SELECT job_id FROM public.embedding_jobs WHERE status IN ('pending_embedding','partial','failed','embedding') "
+                "AND next_attempt_at<=now() AND (lease_until IS NULL OR lease_until<now()) ORDER BY created_at LIMIT 1 "
+                "FOR UPDATE SKIP LOCKED) UPDATE public.embedding_jobs j SET status='embedding',attempts=attempts+1,lease_token=%s, "
+                "lease_until=now()+(%s * interval '1 second'),updated_at=now() FROM candidate c WHERE j.job_id=c.job_id RETURNING j.*",
+                (lease_token, lease_seconds),
+            )
+            job = cur.fetchone()
+            if not job:
+                cur.execute("UPDATE public.embedding_worker_state SET lease_until=NULL,lease_token=NULL,last_worker_status='idle' WHERE singleton=true AND lease_token=%s", (lease_token,))
+            return job
+
+    def renew_embedding_lease(self, job_id, lease_token: str, lease_seconds: int = 240) -> bool:
+        """Renew both leases only while this worker still owns an unexpired claim."""
+        with cursor() as cur:
+            cur.execute(
+                "SELECT 1 FROM public.embedding_worker_state s JOIN public.embedding_jobs j ON j.job_id=%s "
+                "WHERE s.singleton=true AND s.lease_token=%s AND j.lease_token=%s "
+                "AND s.lease_until>now() AND j.lease_until>now() FOR UPDATE OF s,j",
+                (job_id, lease_token, lease_token),
+            )
+            if not cur.fetchone():
+                return False
+            cur.execute(
+                "UPDATE public.embedding_worker_state SET lease_until=now()+(%s * interval '1 second'),updated_at=now() WHERE singleton=true AND lease_token=%s",
+                (lease_seconds, lease_token),
+            )
+            cur.execute(
+                "UPDATE public.embedding_jobs SET lease_until=now()+(%s * interval '1 second'),updated_at=now() WHERE job_id=%s AND lease_token=%s",
+                (lease_seconds, job_id, lease_token),
+            )
+            return cur.rowcount == 1
+
+    def defer_embedding_job(self, job_id, lease_token: str, message: str, not_before, status: str = "pending_embedding", global_next_eligible_at=None) -> bool:
+        """Defer work and release only the leases owned by this worker token."""
+        with cursor() as cur:
+            cur.execute(
+                "SELECT 1 FROM public.embedding_worker_state s JOIN public.embedding_jobs j ON j.job_id=%s "
+                "WHERE s.singleton=true AND s.lease_token=%s AND j.lease_token=%s "
+                "AND s.lease_until>now() AND j.lease_until>now() FOR UPDATE OF s,j",
+                (job_id, lease_token, lease_token),
+            )
+            if not cur.fetchone():
+                return False
+            cur.execute(
+                "UPDATE public.embedding_jobs SET status=%s,next_attempt_at=%s,last_error=%s,lease_until=NULL,lease_token=NULL,updated_at=now() WHERE job_id=%s AND lease_token=%s",
+                (status, not_before, message[:1000], job_id, lease_token),
+            )
+            cur.execute(
+                "UPDATE public.embedding_worker_state SET global_next_eligible_at=COALESCE(%s,global_next_eligible_at),lease_until=NULL,lease_token=NULL,last_worker_status=%s,updated_at=now() WHERE singleton=true AND lease_token=%s",
+                (global_next_eligible_at, status, lease_token),
+            )
+            return cur.rowcount == 1
+
+    def set_embedding_cooldown(self, not_before, status: str = "quota_wait") -> None:
+        """Persist a global cooldown without modifying an active worker lease."""
+        with cursor() as cur:
+            cur.execute(
+                "UPDATE public.embedding_worker_state SET global_next_eligible_at=%s,last_worker_status=%s,updated_at=now() WHERE singleton=true",
+                (not_before, status),
+            )
+
+    def get_embedding_cooldown(self):
+        """Return the persisted global retry time only while it is still active."""
+        with cursor() as cur:
+            cur.execute("SELECT global_next_eligible_at FROM public.embedding_worker_state WHERE singleton=true AND global_next_eligible_at>now()")
+            row = cur.fetchone()
+            return row["global_next_eligible_at"] if row else None
+
+    def finish_embedding_job(self, job: dict[str, Any], vectors: list[list[float]], lease_token: str) -> int:
+        """Atomically replace indexed chunks, advance document metadata, and close the job."""
+        from psycopg2.extras import execute_values
+
+        payload = job["payload"] if isinstance(job["payload"], dict) else json.loads(job["payload"])
+        chunks = payload["chunks"]
+        if len(chunks) != len(vectors):
+            raise ValueError("Embedding result count mismatch")
+        with cursor(statement_timeout=int(os.getenv("SYNC_STATEMENT_TIMEOUT_SECONDS", "120")) * 1000) as cur:
+            cur.execute(
+                "SELECT j.payload->>'content_hash' AS content_hash FROM public.embedding_jobs j "
+                "JOIN public.embedding_worker_state s ON s.singleton=true "
+                "WHERE j.job_id=%s AND j.lease_token=%s AND j.lease_until>now() "
+                "AND s.lease_token=%s AND s.lease_until>now() FOR UPDATE OF j,s",
+                (job["job_id"], lease_token, lease_token),
+            )
+            current_job = cur.fetchone()
+            if not current_job:
+                return -1
+            if current_job["content_hash"] != payload.get("content_hash"):
+                cur.execute("UPDATE public.embedding_worker_state SET lease_until=NULL,lease_token=NULL,last_worker_status='idle' WHERE singleton=true AND lease_token=%s", (lease_token,))
+                return 0
+            cur.execute(
+                "INSERT INTO public.documents(source_id,external_doc_id,title,source_version,source_updated_at,lifecycle_status,content_hash,source_url) "
+                "VALUES(%s,%s,%s,%s,%s,'active',%s,%s) ON CONFLICT(source_id,external_doc_id) DO UPDATE SET "
+                "title=EXCLUDED.title,source_version=EXCLUDED.source_version,source_updated_at=EXCLUDED.source_updated_at, "
+                "lifecycle_status='active',content_hash=EXCLUDED.content_hash,source_url=EXCLUDED.source_url,indexed_at=now() RETURNING document_id",
+                (job["source_id"], job["external_doc_id"], payload["title"], payload["source_version"], payload.get("source_updated_at"), payload["content_hash"], payload["source_url"]),
+            )
+            document_id = cur.fetchone()["document_id"]
+            rows = []
+            for chunk, vector in zip(chunks, vectors):
+                metadata = dict(chunk["metadata"])
+                metadata.update(document_id=str(document_id), source_id=str(job["source_id"]), space_key=payload["space_key"], embedding_model=EMBEDDING_MODEL)
+                rows.append((document_id, job["source_id"], payload["space_key"], int(chunk["chunk_index"]), chunk["content"], _vector_literal(vector), _json(metadata)))
+            cur.execute("DELETE FROM public.document_chunks WHERE document_id=%s", (document_id,))
+            if rows:
+                execute_values(cur,
+                    "INSERT INTO public.document_chunks(document_id,source_id,space_key,chunk_index,content,embedding,metadata) VALUES %s "
+                    "ON CONFLICT(document_id,chunk_index) DO UPDATE SET content=EXCLUDED.content,embedding=EXCLUDED.embedding,metadata=EXCLUDED.metadata",
+                    rows, template="(%s,%s,%s,%s,%s,%s::vector,%s)", page_size=100)
+            cur.execute("UPDATE public.embedding_jobs SET status='indexed',lease_until=NULL,lease_token=NULL,last_error=NULL,updated_at=now() WHERE job_id=%s AND lease_token=%s", (job["job_id"], lease_token))
+            cur.execute("UPDATE public.embedding_worker_state SET lease_until=NULL,lease_token=NULL,last_worker_status='idle',updated_at=now() WHERE singleton=true AND lease_token=%s", (lease_token,))
+        return len(rows)
+
+    def release_embedding_worker(self, lease_token: str, status: str = "idle") -> None:
+        """Release only the singleton worker lease held by the supplied token."""
+        with cursor() as cur:
+            cur.execute("UPDATE public.embedding_worker_state SET lease_until=NULL,lease_token=NULL,last_worker_status=%s,updated_at=now() WHERE singleton=true AND lease_token=%s", (status, lease_token))
+
+    def get_documents_for_source(self, source_id) -> dict[str, dict[str, Any]]:
+        """Return source documents keyed by external page ID."""
+        with cursor() as cur:
+            cur.execute(
+                "SELECT d.external_doc_id,d.document_id,d.source_version,d.source_updated_at,d.lifecycle_status,d.content_hash,d.title,d.source_url,"
+                "COALESCE((SELECT bool_or((c.metadata->>'has_restrictions')::boolean) FROM public.document_chunks c WHERE c.document_id=d.document_id),true) AS has_restrictions,"
+                "(SELECT count(*) FROM public.document_chunks c WHERE c.document_id=d.document_id) AS chunk_count,"
+                "(SELECT max(CASE WHEN c.metadata->>'source_version' ~ '^[0-9]+$' THEN (c.metadata->>'source_version')::integer END) FROM public.document_chunks c WHERE c.document_id=d.document_id) AS chunk_source_version "
+                "FROM public.documents d WHERE d.source_id=%s", (source_id,),
+            )
+            return {row["external_doc_id"]: row for row in cur.fetchall()}
+
+    def get_documents_for_space(self, space_key: str) -> dict[str, dict[str, Any]]:
+        """Read indexed documents for a space without creating a source (dry-run)."""
+        with cursor() as cur:
+            cur.execute(
+                "SELECT d.external_doc_id,d.document_id,d.source_version,d.source_updated_at,d.lifecycle_status,d.content_hash,d.title,d.source_url,"
+                "COALESCE((SELECT bool_or((c.metadata->>'has_restrictions')::boolean) FROM public.document_chunks c WHERE c.document_id=d.document_id),true) AS has_restrictions,"
+                "(SELECT count(*) FROM public.document_chunks c WHERE c.document_id=d.document_id) AS chunk_count,"
+                "(SELECT max(CASE WHEN c.metadata->>'source_version' ~ '^[0-9]+$' THEN (c.metadata->>'source_version')::integer END) FROM public.document_chunks c WHERE c.document_id=d.document_id) AS chunk_source_version "
+                "FROM public.documents d JOIN public.knowledge_sources s ON s.source_id=d.source_id WHERE s.provider='confluence' AND upper(s.space_key)=upper(%s)",
+                (space_key,),
+            )
+            return {row["external_doc_id"]: row for row in cur.fetchall()}
+
+    def count_chunks(self, document_id) -> int:
+        """Return persisted chunk count for one document."""
+        with cursor() as cur:
+            cur.execute("SELECT count(*) AS n FROM public.document_chunks WHERE document_id=%s", (document_id,))
+            return int(cur.fetchone()["n"])
+
+    def get_document_statuses(self, document_ids: list[str]) -> dict[str, str]:
+        """Read lifecycle states for cited document IDs."""
+        if not document_ids:
+            return {}
+        with cursor() as cur:
+            cur.execute("SELECT document_id,lifecycle_status FROM public.documents WHERE document_id=ANY(%s::uuid[])", (document_ids,))
+            return {str(row["document_id"]): row["lifecycle_status"] for row in cur.fetchall()}
+
+    def count_chunks(self, document_id) -> int:
+        """Return persisted chunk count for one document."""
+        with cursor() as cur:
+            cur.execute("SELECT count(*) AS n FROM public.document_chunks WHERE document_id=%s", (document_id,))
+            return int(cur.fetchone()["n"])
+
+    def upsert_document(self, source_id, external_doc_id: str, title: str, source_version: int, source_updated_at, lifecycle_status: str, content_hash: str, source_url: str):
+        """Insert or update a Confluence document and return document_id."""
+        with cursor() as cur:
+            cur.execute(
+                "INSERT INTO public.documents(source_id,external_doc_id,title,source_version,source_updated_at,lifecycle_status,content_hash,source_url) "
+                "VALUES(%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(source_id,external_doc_id) DO UPDATE SET "
+                "title=EXCLUDED.title,source_version=EXCLUDED.source_version,source_updated_at=EXCLUDED.source_updated_at,"
+                "lifecycle_status=EXCLUDED.lifecycle_status,content_hash=EXCLUDED.content_hash,source_url=EXCLUDED.source_url,indexed_at=now() "
+                "RETURNING document_id",
+                (source_id, external_doc_id, title, source_version, source_updated_at, lifecycle_status, content_hash, source_url),
+            )
+            return cur.fetchone()["document_id"]
+
+    def update_document_version(self, document_id, title: str, source_version: int, source_updated_at, lifecycle_status: str, content_hash: str | None = None) -> None:
+        """Update document metadata without replacing existing chunks."""
+        with cursor() as cur:
+            cur.execute(
+                "UPDATE public.documents SET title=%s,source_version=%s,source_updated_at=%s,lifecycle_status=%s,"
+                "content_hash=COALESCE(%s,content_hash),indexed_at=now() WHERE document_id=%s",
+                (title, source_version, source_updated_at, lifecycle_status, content_hash, document_id),
+            )
+
+    def update_chunk_metadata(self, document_id, metadata_patch: dict[str, Any]) -> None:
+        """Merge page metadata into all existing chunks for a document."""
+        with cursor() as cur:
+            cur.execute(
+                "UPDATE public.document_chunks SET metadata=metadata || %s::jsonb WHERE document_id=%s",
+                (json.dumps(metadata_patch), document_id),
+            )
+
+    def set_document_status(self, document_id, lifecycle_status: str) -> None:
+        """Change lifecycle state while preserving the document record."""
+        with cursor() as cur:
+            cur.execute("UPDATE public.documents SET lifecycle_status=%s WHERE document_id=%s", (lifecycle_status, document_id))
+
+    def delete_document(self, document_id) -> None:
+        """Delete a document; its chunks cascade in the database."""
+        with cursor() as cur:
+            cur.execute("DELETE FROM public.documents WHERE document_id=%s", (document_id,))
+
+    def replace_document_chunks(self, document_id, source_id, space_key: str, chunks_with_embeddings: list[dict[str, Any]]) -> int:
+        """Replace chunks for a document atomically using batched execute_values."""
+        from psycopg2.extras import execute_values
 
         rows = []
-        for index, (chunk, vector) in enumerate(zip(chunks, vectors)):
-            chunk_id = str(chunk.get("id") or hashlib.sha256(
-                f"{chunk['content']}:{index}".encode("utf-8")
-            ).hexdigest())
-            vector_literal = "[" + ",".join(str(value) for value in vector) + "]"
-            rows.append((chunk_id, chunk["content"], Json(chunk.get("metadata", {})), vector_literal))
-
-        try:
-            with self._lock, self._connect() as connection:
-                with connection.cursor() as cursor:
-                    cursor.executemany(
-                        """INSERT INTO document_chunks (id, content, metadata, embedding)
-                           VALUES (%s, %s, %s, %s::vector)
-                           ON CONFLICT (id) DO UPDATE SET
-                               content = EXCLUDED.content,
-                               metadata = EXCLUDED.metadata,
-                               embedding = EXCLUDED.embedding""",
-                        rows,
-                    )
-        except Exception as exc:
-            logger.exception("PostgreSQL insert failed; using the process-local empty/live index")
-            return _switch_to_fallback().add_documents(chunks)
+        for chunk in chunks_with_embeddings:
+            metadata = dict(chunk["metadata"])
+            metadata.setdefault("document_id", str(document_id))
+            metadata.setdefault("source_id", str(source_id))
+            metadata.setdefault("space_key", space_key)
+            metadata.setdefault("embedding_model", EMBEDDING_MODEL)
+            rows.append((document_id, source_id, space_key, int(chunk["chunk_index"]), chunk["content"], _vector_literal(chunk["embedding"]), _json(metadata)))
+        with cursor(statement_timeout=int(os.getenv("SYNC_STATEMENT_TIMEOUT_SECONDS", "120")) * 1000) as cur:
+            cur.execute("DELETE FROM public.document_chunks WHERE document_id=%s", (document_id,))
+            if rows:
+                execute_values(
+                    cur,
+                    "INSERT INTO public.document_chunks(document_id,source_id,space_key,chunk_index,content,embedding,metadata) VALUES %s "
+                    "ON CONFLICT(document_id,chunk_index) DO UPDATE SET content=EXCLUDED.content,embedding=EXCLUDED.embedding,metadata=EXCLUDED.metadata",
+                    rows, template="(%s,%s,%s,%s,%s,%s::vector,%s)", page_size=100,
+                )
         return len(rows)
 
-    def sync_space_documents(self, chunks: list[dict[str, Any]], space_key: str) -> int:
-        """Atomically replace one space's rows with a complete fetched snapshot."""
-        chunks = [chunk for chunk in chunks if isinstance(chunk, dict) and isinstance(chunk.get("content"), str) and chunk["content"].strip()]
-        _validate_chunks(chunks)
-        from psycopg2.extras import Json
+    def get_cached_permission(self, email: str, space_key: str):
+        """Fetch one cached permission row."""
+        with cursor() as cur:
+            cur.execute("SELECT * FROM public.user_space_permissions WHERE user_email=%s AND space_key=%s", (email, space_key))
+            return cur.fetchone()
 
+    def get_cached_permissions(self, email: str, space_keys: list[str]) -> dict[str, dict[str, Any]]:
+        """Fetch cached permission rows for all candidate spaces in one query."""
+        if not space_keys:
+            return {}
+        with cursor() as cur:
+            cur.execute("SELECT * FROM public.user_space_permissions WHERE user_email=%s AND space_key=ANY(%s::text[])", (email, space_keys))
+            return {row["space_key"]: row for row in cur.fetchall()}
+
+    def upsert_permission(self, email: str, space_key: str, can_read: bool, account_id: str | None, expires_at, source: str = "confluence_api") -> None:
+        """Insert or update a clean Confluence permission decision."""
+        with cursor() as cur:
+            cur.execute(
+                "INSERT INTO public.user_space_permissions(user_email,space_key,can_read,confluence_account_id,checked_at,expires_at,permission_source) "
+                "VALUES(%s,%s,%s,%s,now(),%s,%s) ON CONFLICT(user_email,space_key) DO UPDATE SET "
+                "can_read=EXCLUDED.can_read,confluence_account_id=EXCLUDED.confluence_account_id,checked_at=now(),"
+                "expires_at=EXCLUDED.expires_at,permission_source=EXCLUDED.permission_source",
+                (email, space_key, can_read, account_id, expires_at, source),
+            )
+
+    def start_sync_run(self, source_id, trigger_type: str):
+        """Create a running sync audit row."""
+        with cursor() as cur:
+            cur.execute("INSERT INTO public.sync_runs(source_id,trigger_type,status) VALUES(%s,%s,'running') RETURNING sync_run_id", (source_id, trigger_type))
+            return cur.fetchone()["sync_run_id"]
+
+    def finish_sync_run(self, run_id, status: str, pages_checked: int, pages_changed: int, pages_deleted: int, chunks_upserted: int) -> None:
+        """Finish a sync run with per-source counters."""
+        with cursor() as cur:
+            cur.execute(
+                "UPDATE public.sync_runs SET status=%s,pages_checked=%s,pages_changed=%s,pages_deleted=%s,chunks_upserted=%s,finished_at=now() WHERE sync_run_id=%s",
+                (status, pages_checked, pages_changed, pages_deleted, chunks_upserted, run_id),
+            )
+
+    def find_recent_running_run(self, within_minutes: int = 30):
+        """Return one running sync ID newer than the requested age."""
+        with cursor() as cur:
+            cur.execute("SELECT sync_run_id FROM public.sync_runs WHERE status='running' AND started_at>now()-(%s * interval '1 minute') LIMIT 1", (within_minutes,))
+            row = cur.fetchone()
+            return row["sync_run_id"] if row else None
+
+    def latest_sync_runs(self, limit: int = 20) -> list[dict[str, Any]]:
+        """Read recent sync audit rows for helper-script reporting."""
+        with cursor() as cur:
+            cur.execute("SELECT source_id,trigger_type,status,pages_checked,pages_changed,pages_deleted,chunks_upserted,started_at,finished_at FROM public.sync_runs ORDER BY started_at DESC LIMIT %s", (max(1, min(limit, 100)),))
+            return cur.fetchall()
+
+    def mark_stale_sync_runs(self) -> None:
+        """Mark sync rows older than thirty minutes failed."""
+        with cursor() as cur:
+            cur.execute("UPDATE public.sync_runs SET status='failed',finished_at=now() WHERE status='running' AND started_at<now()-interval '30 minutes'")
+
+    def insert_query_log(self, **values: Any) -> None:
+        """Attempt one audit insert; logging failures never change the answer."""
+        columns = ("slack_user_email", "question", "generated_answer", "chunks_retrieved", "source_count", "retrieval_score", "cited_document_ids", "latency_ms", "answer_generated", "access_granted")
         try:
-            with self._lock, self._connect() as connection:
-                with connection.cursor() as cursor:
-                    cursor.execute(
-                        "SELECT id, content, embedding::text FROM public.document_chunks WHERE metadata->>'space_key' = %s",
-                        (space_key,),
-                    )
-                    existing = {row[0]: (row[1], row[2]) for row in cursor.fetchall()}
-
-                    identified_chunks = []
-                    for index, chunk in enumerate(chunks):
-                        chunk_id = str(chunk.get("id") or hashlib.sha256(f"{chunk['content']}:{index}".encode("utf-8")).hexdigest())
-                        identified_chunks.append((chunk_id, chunk))
-
-                    changed = [
-                        chunk for chunk_id, chunk in identified_chunks
-                        if chunk_id not in existing or existing[chunk_id][0] != chunk["content"]
-                    ]
-                    changed_vectors = iter(_embed([chunk["content"] for chunk in changed]))
-                    rows = []
-                    active_page_ids = {
-                        str(chunk.get("metadata", {}).get("page_id"))
-                        for chunk in chunks
-                        if chunk.get("metadata", {}).get("page_id") is not None
-                    }
-                    active_chunk_ids = [chunk_id for chunk_id, _ in identified_chunks]
-                    for chunk_id, chunk in identified_chunks:
-                        if chunk_id in existing and existing[chunk_id][0] == chunk["content"]:
-                            vector_literal = existing[chunk_id][1]
-                        else:
-                            vector = next(changed_vectors)
-                            vector_literal = "[" + ",".join(str(value) for value in vector) + "]"
-                        rows.append((chunk_id, chunk["content"], Json(chunk.get("metadata", {})), vector_literal))
-
-                    # The fetched snapshot is complete, so remove stale page IDs
-                    # explicitly before replacing the active space snapshot.
-                    if active_page_ids:
-                        cursor.execute(
-                            "DELETE FROM public.document_chunks WHERE metadata->>'space_key' = %s AND (metadata->>'page_id' IS NULL OR metadata->>'page_id' <> ALL(%s))",
-                            (space_key, list(active_page_ids)),
-                        )
-                    else:
-                        # A completed empty fetch means all pages in this space
-                        # were removed; incomplete fetches are rejected upstream.
-                        cursor.execute(
-                            "DELETE FROM public.document_chunks WHERE metadata->>'space_key' = %s",
-                            (space_key,),
-                        )
-                    # Prune old chunk IDs for active pages that were re-chunked.
-                    if active_chunk_ids:
-                        cursor.execute(
-                            "DELETE FROM public.document_chunks WHERE metadata->>'space_key' = %s AND id <> ALL(%s)",
-                            (space_key, active_chunk_ids),
-                        )
-                    elif active_page_ids:
-                        cursor.execute(
-                            "DELETE FROM public.document_chunks WHERE metadata->>'space_key' = %s",
-                            (space_key,),
-                        )
-                    if rows:
-                        cursor.executemany(
-                            """INSERT INTO public.document_chunks (id, content, metadata, embedding)
-                               VALUES (%s, %s, %s, %s::vector)
-                               ON CONFLICT (id) DO UPDATE SET
-                                   content = EXCLUDED.content,
-                                   metadata = EXCLUDED.metadata,
-                                   embedding = EXCLUDED.embedding""",
-                            rows,
-                        )
+            with cursor() as cur:
+                cur.execute(
+                    "INSERT INTO public.query_logs(" + ",".join(columns) + ") VALUES(" + ",".join(["%s"] * len(columns)) + ")",
+                    tuple(values.get(column) for column in columns),
+                )
+            self.last_query_log_written = True
         except Exception:
-            logger.exception("PostgreSQL space sync failed; prior snapshot retained")
-            raise
-        return len(rows)
+            self.last_query_log_written = False
+            logger.warning("Query audit logging failed", exc_info=True)
 
-    def search(
-        self, query_text: str, top_k: int = 7, allowed_spaces: list[str] | None = None
-    ) -> list[dict[str, Any]]:
-        """Search through the hybrid RPC, with inline SQL fallback if absent."""
-        if top_k <= 0 or not query_text.strip():
+    def search(self, query_text: str, top_k: int = 7, allowed_spaces: list[str] | None = None) -> list[dict[str, Any]]:
+        """Run hybrid RPC retrieval, using equivalent inline SQL only if RPC is absent."""
+        if top_k <= 0 or not allowed_spaces:
             return []
-        spaces = list(allowed_spaces or [])
-        if not spaces:
-            return []
-        logger.info("Vector search received query=%r top_k=%d allowed_spaces=%s", query_text, top_k, spaces)
-        normalized = re.sub(r"[^a-z\s]", "", query_text.lower()).strip()
-        if re.fullmatch(r"(?:hello|hi|hey|good morning|good afternoon|good evening)(?: brok)?", normalized):
-            return [{
-                "content": "Hello! I'm Brok, your Katalon knowledge assistant. Ask me a question about the indexed documents and I'll help you find an answer.",
-                "metadata": {"title": "Brok Assistant", "source": "Brok", "url": ""},
-                "score": 1.0,
-            }]
-        vector = _embed([query_text])[0]
-        logger.info("Query embedding generated dimension=%d", len(vector))
-        if len(vector) != VECTOR_DIMENSIONS:
-            logger.error(
-                "Query embedding dimension mismatch: expected=%d actual=%d",
-                VECTOR_DIMENSIONS, len(vector),
-            )
-            return self._local_search(query_text, top_k, spaces)
-        vector_literal = "[" + ",".join(str(value) for value in vector) + "]"
+        vector = _vector_literal(generate_embeddings([query_text], "RETRIEVAL_QUERY")[0])
         try:
-            with self._connect() as connection:
-                with connection.cursor() as cursor:
-                    cursor.execute(
-                        """SELECT content, metadata, score
-                           FROM public.match_documents_hybrid(
-                               %s::vector, %s::text, %s::integer, %s::text[]
-                           )""",
-                        (vector_literal, query_text, int(top_k), spaces),
-                    )
-                    rows = cursor.fetchall()
-                    logger.info("Hybrid RPC returned %d rows", len(rows))
-        except Exception as exc:
-            sqlstate = getattr(exc, "pgcode", None)
-            missing_rpc = (
-                sqlstate == "42883"
-                or ("match_documents_hybrid" in str(exc) and "does not exist" in str(exc))
-            )
+            with cursor() as cur:
+                cur.execute(
+                    "SELECT content,metadata,score FROM public.match_documents_hybrid(%s::vector,%s::text,%s::integer,%s::text[])",
+                    (vector, query_text, int(top_k), allowed_spaces),
+                )
+                rows = cur.fetchall()
+            self.last_search_path = "rpc"
+            logger.info("Hybrid RPC path used rows=%d", len(rows))
+        except StoreUnavailableError as exc:
+            missing_rpc = exc.pgcode == "42883" or ("match_documents_hybrid" in str(exc) and "does not exist" in str(exc))
             if not missing_rpc:
-                logger.warning("PostgreSQL hybrid RPC search failed: %s", exc)
-                return self._local_search(query_text, top_k, spaces)
-            logger.warning("Hybrid RPC is missing; using inline hybrid SQL against public.document_chunks: %s", exc)
-            try:
-                with self._connect() as connection:
-                    with connection.cursor() as cursor:
-                        cursor.execute(
-                            """SELECT content, metadata,
-                                      (1 - (embedding <=> %s::vector)) AS score
-                               FROM public.document_chunks
-                               WHERE metadata->>'space_key' = ANY(%s::text[])
-                               ORDER BY
-                                 (CASE WHEN to_tsvector('english', coalesce(metadata->>'title', ''))
-                                            @@ plainto_tsquery('english', %s)
-                                       THEN 0.5 ELSE 0.0 END
-                                  + 2.0 * ts_rank_cd(
-                                     to_tsvector('english', coalesce(metadata->>'title', '')),
-                                     plainto_tsquery('english', %s)
-                                  ) + 0.25 * ts_rank_cd(
-                                     to_tsvector('english', content),
-                                     plainto_tsquery('english', %s)
-                                  )) DESC,
-                                 embedding <=> %s::vector
-                               LIMIT %s""",
-                            (vector_literal, spaces, query_text, query_text, query_text, vector_literal, int(top_k)),
-                        )
-                        rows = cursor.fetchall()
-                        logger.info("Inline hybrid SQL returned %d rows", len(rows))
-            except Exception as fallback_exc:
-                logger.warning("PostgreSQL inline hybrid SQL failed; using process-local indexed documents: %s", fallback_exc)
-                return self._local_search(query_text, top_k, spaces)
-        return [
-            {"content": content, "metadata": metadata if isinstance(metadata, dict) else json.loads(metadata), "score": float(score)}
-            for content, metadata, score in rows
-        ]
-
-    @staticmethod
-    def _local_search(query_text: str, top_k: int, spaces: list[str]) -> list[dict[str, Any]]:
-        """Search the populated process-local fallback without replacing it."""
-        fallback = _switch_to_fallback()
-        logger.warning("Using process-local fallback; indexed document count=%d", fallback.document_count)
-        results = fallback.search(query_text, top_k, spaces)
-        logger.info("Process-local vector search returned %d rows", len(results))
+                raise
+            logger.warning("Hybrid RPC missing; using inline hybrid SQL")
+            self.last_search_path = "inline"
+            with cursor() as cur:
+                cur.execute(
+                    "SELECT c.content,c.metadata,(0.70*GREATEST(1-(c.embedding <=> %s::vector),0)+ "
+                    "0.30*LEAST(ts_rank_cd(c.search_tsv,plainto_tsquery('english',%s)),1)) AS score "
+                    "FROM public.document_chunks c JOIN public.documents d ON d.document_id=c.document_id "
+                    "WHERE c.space_key=ANY(%s::text[]) AND d.lifecycle_status='active' AND c.embedding IS NOT NULL "
+                    "ORDER BY score DESC LIMIT %s",
+                    (vector, query_text, allowed_spaces, int(top_k)),
+                )
+                rows = cur.fetchall()
+        results = []
+        for row in rows:
+            metadata = row["metadata"]
+            if not isinstance(metadata, dict):
+                metadata = json.loads(metadata)
+            results.append({"content": row["content"], "metadata": metadata, "score": float(row["score"])})
         return results
 
 
-_default_store: PostgresVectorStore | InMemoryVectorStore | None = None
+_default_store = None
 _store_lock = RLock()
 
 
-def _build_fallback_store() -> InMemoryVectorStore:
-    """Create an empty process-local store; only ingestion can add live pages."""
-    return InMemoryVectorStore()
-
-
-def _switch_to_fallback() -> InMemoryVectorStore:
-    """Replace an unavailable database with an empty process-local store."""
-    global _default_store
-    with _store_lock:
-        if not isinstance(_default_store, InMemoryVectorStore):
-            _default_store = _build_fallback_store()
-        return _default_store
-
-
-def get_vector_store() -> PostgresVectorStore | InMemoryVectorStore:
-    """Return the process-wide store, falling back when DATABASE_URL is unset."""
+def get_vector_store():
+    """Return the configured persistent or explicitly enabled development store."""
     global _default_store
     with _store_lock:
         if _default_store is None:
-            database_url = os.getenv("DATABASE_URL")
-            if database_url:
-                try:
-                    _default_store = PostgresVectorStore(database_url)
-                except Exception as exc:
-                    logger.warning("PostgreSQL unavailable; using an empty in-memory store: %s", exc)
-                    _default_store = _build_fallback_store()
+            if os.getenv("DATABASE_URL"):
+                _default_store = PostgresVectorStore()
+            elif os.getenv("ALLOW_MEMORY_FALLBACK", "false").lower() == "true":
+                _default_store = InMemoryVectorStore()
             else:
-                logger.info("DATABASE_URL is unset; using empty in-memory vector store")
-                _default_store = _build_fallback_store()
+                raise StoreUnavailableError("DATABASE_URL is not configured")
         return _default_store
