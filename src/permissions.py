@@ -51,8 +51,12 @@ def _write_static_grants(store, email: str, spaces: set[str]) -> None:
     """Write permanent fallback grants without creating static denials."""
     if not spaces:
         return
-    for space in sorted(spaces):
-        store.upsert_permission(email, space, True, None, None, "static_env")
+    try:
+        for space in sorted(spaces):
+            store.upsert_permission(email, space, True, None, None, "static_env")
+    except Exception as exc:
+        logger.warning("Static permission cache write failed type=%s sqlstate=%s", type(exc).__name__, getattr(exc, "pgcode", None) or getattr(exc, "sqlstate", None) or "-")
+        raise
 
 
 def _log_static_fallback_count() -> None:
@@ -82,6 +86,7 @@ class LookupOutcome:
     status: str
     account_id: str | None = None
     status_code: int | None = None
+    reason: str | None = None
 
 
 def lookup_outcomes(checker: "ConfluenceCloudChecker", email: str) -> list[LookupOutcome]:
@@ -111,6 +116,8 @@ def lookup_outcomes(checker: "ConfluenceCloudChecker", email: str) -> list[Looku
             account_id, status, code = strategy(normalized)
         except PermissionCheckError as exc:
             account_id, status, code = None, "error", exc.status_code
+            outcomes.append(LookupOutcome(name, status, account_id, code, str(exc)))
+            continue
         outcomes.append(LookupOutcome(name, status, account_id, code))
         if status == "found" and account_id:
             break
@@ -356,22 +363,27 @@ class PermissionService:
             return context
         try:
             sources = [row for row in self.store.list_sources() if row.get("provider") == "confluence"]
-        except StoreUnavailableError:
-            logger.warning("Permission source lookup failed")
+        except StoreUnavailableError as exc:
+            logger.warning("Permission source lookup failed type=%s sqlstate=%s", type(exc).__name__, getattr(exc, "pgcode", None) or getattr(exc, "sqlstate", None) or "-")
             raise
         except Exception as exc:
-            logger.warning("Permission source lookup failed")
+            logger.warning("Permission source lookup failed type=%s sqlstate=%s", type(exc).__name__, getattr(exc, "pgcode", None) or getattr(exc, "sqlstate", None) or "-")
             context.stats["errors"] += 1
             raise StoreUnavailableError("Permission source lookup failed") from exc
         space_keys = sorted({str(source["space_key"]).strip().upper() for source in sources if source.get("space_key")} | {key.upper() for key in __import__("src.space_config", fromlist=["get_target_spaces"]).get_target_spaces()})
         static_spaces = _static_spaces(normalized)
+        static_candidate_spaces = static_spaces & set(space_keys)
+        logger.info(
+            "Permission request config email_valid=%s static_user_match=%s static_space_count=%d candidate_space_count=%d matching_static_space_count=%d",
+            bool(EMAIL_PATTERN.match(normalized)), bool(static_spaces), len(static_spaces), len(space_keys), len(static_candidate_spaces),
+        )
         try:
             cached_rows = self.store.get_cached_permissions(normalized, space_keys)
-        except StoreUnavailableError:
-            logger.warning("Permission cache read failed")
+        except StoreUnavailableError as exc:
+            logger.warning("Permission cache read failed type=%s sqlstate=%s", type(exc).__name__, getattr(exc, "pgcode", None) or getattr(exc, "sqlstate", None) or "-")
             raise
         except Exception as exc:
-            logger.warning("Permission cache read failed")
+            logger.warning("Permission cache read failed type=%s sqlstate=%s", type(exc).__name__, getattr(exc, "pgcode", None) or getattr(exc, "sqlstate", None) or "-")
             context.stats["errors"] += 1
             raise StoreUnavailableError("Permission cache read failed") from exc
         now = datetime.now(timezone.utc)
@@ -415,12 +427,29 @@ class PermissionService:
                 logger.warning("Permission check denied reason=lookup_error code=%s", exc.status_code or "transport")
         if account_id is None:
             reason = "lookup_error" if lookup_status == "error" else "lookup_unavailable" if lookup_status == "unavailable" else "account_not_found"
-            logger.warning("Permission check denied reason=%s", reason)
-            if static_spaces:
-                _write_static_grants(self.store, normalized, static_spaces & set(space_keys))
-                context.allowed_spaces = sorted(static_spaces & set(space_keys))
+            if lookup_status == "unavailable":
+                outcomes = context.strategy_results
+                strategy_details = ",".join(
+                    f"{item.strategy}:{item.status}:http={item.status_code or '-'}:reason={item.reason or '-'}"
+                    for item in outcomes
+                ) or "none"
+                logger.warning(
+                    "Identity lookup unavailable strategies=%s groups_configured=%s org_credentials_configured=%s jira_enabled=%s",
+                    strategy_details,
+                    bool(os.getenv("CONFLUENCE_LOOKUP_GROUPS", "").strip()),
+                    bool(os.getenv("ATLASSIAN_ORG_ID", "").strip() and os.getenv("ATLASSIAN_ADMIN_API_KEY", "").strip()),
+                    os.getenv("CONFLUENCE_LOOKUP_JIRA", "false").lower() == "true",
+                )
+            if static_candidate_spaces:
+                _write_static_grants(self.store, normalized, static_candidate_spaces)
+                context.allowed_spaces = sorted(static_candidate_spaces)
                 context.decision_path = "static_env"
-                logger.warning("Permission check fallback reason=static_fallback_used")
+                logger.warning("Permission fallback applied source=static_env spaces=%d lookup_status=%s", len(static_candidate_spaces), lookup_status)
+            else:
+                logger.warning(
+                    "Permission check denied reason=%s static_user_match=%s static_space_count=%d candidate_space_count=%d matching_static_space_count=0",
+                    reason, bool(static_spaces), len(static_spaces), len(space_keys),
+                )
             context.stats["denials"] += len(stale) if not context.allowed_spaces else 0
             return context
         context.account_id = account_id
@@ -464,11 +493,11 @@ class PermissionService:
             expires = now + timedelta(seconds=ttl_grant if grant else ttl_deny)
             try:
                 self.store.upsert_permission(normalized, space, grant, account_id, expires)
-            except StoreUnavailableError:
-                logger.warning("Permission cache write failed")
+            except StoreUnavailableError as exc:
+                logger.warning("Permission cache write failed type=%s sqlstate=%s", type(exc).__name__, getattr(exc, "pgcode", None) or getattr(exc, "sqlstate", None) or "-")
                 raise
             except Exception as exc:
-                logger.warning("Permission cache write failed")
+                logger.warning("Permission cache write failed type=%s sqlstate=%s", type(exc).__name__, getattr(exc, "pgcode", None) or getattr(exc, "sqlstate", None) or "-")
                 context.stats["errors"] += 1
                 raise StoreUnavailableError("Permission cache write failed") from exc
             context.stats["live_checks"] += 1
