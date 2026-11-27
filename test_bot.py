@@ -47,7 +47,7 @@ def configure_fake_permissions() -> None:
     set_permission_service(PermissionService(store=get_vector_store(), checker=FakeConfluenceChecker()))
 
 # Report configuration status without printing or exposing any secret value.
-api_key_configured = bool(os.getenv("SLACK_API_KEY") or os.getenv("GEMINI_API_KEY"))
+api_key_configured = bool(os.getenv("SLACK_API_KEY_1") or os.getenv("SLACK_API_KEY_2"))
 
 # ==============================================================================
 # EVALUATION RUBRIC WEIGHTS (100 UNIT CASES TOTAL)

@@ -80,6 +80,7 @@ app = FastAPI(title="Slack RAG Bot (Brok)", version="1.1.0", lifespan=lifespan)
 _WORKER_LEASE_SECONDS = 240
 _WORKER_RENEW_SECONDS = 60
 _WORKER_RENEW_JOIN_SECONDS = 40
+_WORKER_MAX_JOBS_PER_INVOCATION = min(10, max(1, int(os.getenv("EMBEDDING_WORKER_MAX_JOBS", "10"))))
 
 
 def _renew_embedding_lease(store, job_id, lease_token: str, stop: Event, lost: Event, ownership_lock=None) -> None:
@@ -101,7 +102,7 @@ def _renew_embedding_lease(store, job_id, lease_token: str, stop: Event, lost: E
                 return
 
 
-def _process_embedding_job(store, job: dict, lease_token: str) -> None:
+def _process_embedding_job(store, job: dict, lease_token: str) -> bool:
     """Process one claimed queue job with renewable, owner-checked leases."""
     stop = Event()
     lost = Event()
@@ -119,31 +120,52 @@ def _process_embedding_job(store, job: dict, lease_token: str) -> None:
         vectors = generate_embeddings([chunk["content"] for chunk in chunks], "RETRIEVAL_DOCUMENT")
         with ownership_lock:
             if lost.is_set():
-                return
+                return False
             count = store.finish_embedding_job(job, vectors, lease_token)
             stop.set()
         if count < 0:
             logger.warning("Embedding worker stopped after losing lease ownership")
-            return
+            return False
         logger.info("Embedding worker finished job status=%s chunks=%d", "indexed" if count else "superseded", count)
+        return True
     except EmbeddingUnavailableError as exc:
         stop.set()
         renewal.join(timeout=_WORKER_RENEW_JOIN_SECONDS)
         daily = getattr(exc, "daily_quota_exhausted", False) or is_daily_quota_exhausted()
-        retry_at = next_daily_quota_reset() if daily else datetime.now(timezone.utc) + timedelta(seconds=60)
+        retry_at = getattr(exc, "retry_at", None) or (next_daily_quota_reset() if daily else datetime.now(timezone.utc) + timedelta(seconds=60))
         store.defer_embedding_job(
             job["job_id"], lease_token,
             "daily quota exhausted" if daily else "temporary embedding unavailability",
-            retry_at, global_next_eligible_at=retry_at if daily else None,
+            retry_at, global_next_eligible_at=retry_at,
         )
+        return False
     except Exception:
         logger.warning("Embedding worker job failed", exc_info=True)
         stop.set()
         renewal.join(timeout=_WORKER_RENEW_JOIN_SECONDS)
         store.defer_embedding_job(job["job_id"], lease_token, "worker processing failed", datetime.now(timezone.utc) + timedelta(minutes=5), status="failed")
+        return False
     finally:
         stop.set()
         renewal.join(timeout=_WORKER_RENEW_JOIN_SECONDS)
+
+
+def _drain_embedding_jobs(store, first_job: dict, first_lease_token: str, max_jobs: int) -> None:
+    """Process a bounded sequence of currently eligible jobs under normal leases."""
+    job, lease_token = first_job, first_lease_token
+    for index in range(max_jobs):
+        if not _process_embedding_job(store, job, lease_token):
+            return
+        if index + 1 >= max_jobs:
+            return
+        lease_token = str(uuid4())
+        try:
+            job = store.claim_embedding_job(lease_token, lease_seconds=_WORKER_LEASE_SECONDS)
+        except Exception:
+            logger.warning("Embedding worker could not claim the next job", exc_info=True)
+            return
+        if not job:
+            return
 
 
 @app.get("/")
@@ -181,7 +203,7 @@ async def slack_events(request: Request):
 
 @app.post("/internal/embedding-worker/tick")
 def embedding_worker_tick(request: Request, background_tasks: BackgroundTasks):
-    """Authenticate, persist a lease, and enqueue one bounded background job."""
+    """Authenticate, claim work, and enqueue a bounded batch in the background."""
     expected = os.getenv("EMBEDDING_WORKER_SECRET", "")
     supplied = request.headers.get("X-Embedding-Worker-Secret", "")
     if not expected or not hmac.compare_digest(supplied, expected):
@@ -195,5 +217,5 @@ def embedding_worker_tick(request: Request, background_tasks: BackgroundTasks):
         return JSONResponse(status_code=503, content={"status": "unavailable"})
     if not job:
         return {"status": "idle"}
-    background_tasks.add_task(_process_embedding_job, store, job, lease_token)
-    return JSONResponse(status_code=202, content={"status": "accepted", "job_id": str(job["job_id"])})
+    background_tasks.add_task(_drain_embedding_jobs, store, job, lease_token, _WORKER_MAX_JOBS_PER_INVOCATION)
+    return JSONResponse(status_code=202, content={"status": "accepted", "job_id": str(job["job_id"]), "max_jobs": _WORKER_MAX_JOBS_PER_INVOCATION})

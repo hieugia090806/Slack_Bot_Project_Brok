@@ -1410,7 +1410,7 @@ def _gemini_vectors(texts: list[str], task_type: str) -> list[list[float]]:
     from google import genai
     from google.genai import types
 
-    api_key = os.getenv("SLACK_API_KEY") or os.getenv("GEMINI_API_KEY")
+    api_key = os.getenv("SLACK_API_KEY_1") or os.getenv("SLACK_API_KEY_2")
     client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=15000, retry_options=types.HttpRetryOptions(attempts=1)))
     results: list[list[float]] = []
     for start in range(0, len(texts), EMBEDDING_BATCH_SIZE):
@@ -1460,7 +1460,7 @@ def generate_embeddings(texts: list[str], task_type: str = "RETRIEVAL_DOCUMENT")
             _STANDALONE_RECOVERY_CALLS += 1
             standalone_scope = True
         EMBEDDING_CALL_COUNT += 1
-    has_key = bool(os.getenv("SLACK_API_KEY") or os.getenv("GEMINI_API_KEY"))
+    has_key = bool(os.getenv("SLACK_API_KEY_1") or os.getenv("SLACK_API_KEY_2"))
     try:
         if not has_key:
             raise RuntimeError("Gemini credentials missing")

@@ -327,11 +327,13 @@ def _process_page(
         try:
             vectors = generate_embeddings(text_chunks, "RETRIEVAL_DOCUMENT")
         except EmbeddingUnavailableError as exc:
-            if not (getattr(exc, "daily_quota_exhausted", False) or is_daily_quota_exhausted()):
+            daily = getattr(exc, "daily_quota_exhausted", False) or is_daily_quota_exhausted()
+            if not (getattr(exc, "defer_work", False) or daily):
                 raise
-            retry_at = next_daily_quota_reset()
+            retry_at = getattr(exc, "retry_at", None) or (next_daily_quota_reset() if daily else None)
             store.enqueue_embedding_job(source_id, page_id, payload, retry_at)
-            store.set_embedding_cooldown(retry_at)
+            if retry_at is not None:
+                store.set_embedding_cooldown(retry_at, "quota_wait" if daily else "key_cooldown")
             outcome.errors += 1
             outcome.pages_failed += 1
             logger.warning("Page queued for embedding after daily quota exhaustion page_id=%s", page_id)

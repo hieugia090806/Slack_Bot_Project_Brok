@@ -18,7 +18,10 @@ services:
         sync: false
       - key: DATABASE_URL
         sync: false
-      - key: SLACK_API_KEY
+      # Gemini API keys only; separate from Slack bot/signing credentials.
+      - key: SLACK_API_KEY_1
+        sync: false
+      - key: SLACK_API_KEY_2
         sync: false
       - key: EMBEDDING_DIM
         value: "384"

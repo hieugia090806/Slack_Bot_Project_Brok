@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 from types import SimpleNamespace
 import hashlib
 import sys
@@ -274,12 +275,14 @@ def test_run_category_pass_does_not_reference_failure_locals():
 
 def _install_fake_gemini(monkeypatch, outcomes):
     """Install an offline Google GenAI fake for embedding retry tests."""
+    monkeypatch.delenv("SLACK_API_KEY_2", raising=False)
     embedding._LAST_EMBEDDING_AT = 0.0
     embedding._EMBEDDING_NOT_BEFORE = 0.0
     embedding._RECOVERY_STARTED_AT = None
     embedding._RECOVERY_EXHAUSTED = False
     embedding._RECOVERY_EXHAUSTION_LOGGED = False
     embedding._RECOVERY_429_COUNT = 0
+    embedding._GEMINI_KEY_STATES.clear()
     class Models:
         def __init__(self):
             self.calls = 0
@@ -308,27 +311,175 @@ def _install_fake_gemini(monkeypatch, outcomes):
 
 
 class FakeEmbeddingApiError(Exception):
-    def __init__(self, status, retry_after=None):
-        super().__init__(f"HTTP {status}")
+    def __init__(self, status, retry_after=None, message=""):
+        super().__init__(f"HTTP {status} {message}")
         self.code = status
+        self.message = message
         self.response = SimpleNamespace(headers={"Retry-After": str(retry_after)} if retry_after is not None else {})
 
 
 def test_gemini_429_honors_retry_after(monkeypatch):
-    monkeypatch.setenv("GEMINI_API_KEY", "fake")
+    monkeypatch.setenv("SLACK_API_KEY_1", "fake")
     monkeypatch.setenv("EMBEDDING_MIN_INTERVAL_SECONDS", "0")
     monkeypatch.setenv("EMBEDDING_429_COOLDOWN_SECONDS", "10")
     monkeypatch.setenv("EMBEDDING_MAX_RECOVERY_SECONDS", "300")
+    clock = [100.0]
     sleeps = []
-    monkeypatch.setattr(embedding.time, "sleep", sleeps.append)
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        clock[0] += seconds
+
+    monkeypatch.setattr(embedding.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(embedding.time, "sleep", sleep)
     _install_fake_gemini(monkeypatch, [FakeEmbeddingApiError(429, 15), object()])
     vectors = embedding._gemini_vectors(["text"], "RETRIEVAL_DOCUMENT")
     assert len(vectors) == 1
     assert sleeps == pytest.approx([15], abs=1e-3)
 
 
+def test_retry_after_http_date_is_parsed(monkeypatch):
+    target = datetime.now(timezone.utc) + timedelta(seconds=20)
+    error = FakeEmbeddingApiError(429)
+    error.response.headers = {"Retry-After": format_datetime(target, usegmt=True)}
+    seconds = embedding._retry_after_seconds(error)
+    assert seconds is not None and 0 < seconds <= 20
+
+
+def _install_dual_gemini(monkeypatch, outcomes):
+    """Install isolated fake clients and call counters for both Gemini key slots."""
+    calls = {"primary": [], "secondary": []}
+    key_to_slot = {"primary-test-key": "primary", "secondary-test-key": "secondary"}
+
+    class Models:
+        def __init__(self, slot):
+            self.slot = slot
+
+        def embed_content(self, **kwargs):
+            calls[self.slot].append(kwargs["config"]["task_type"])
+            result = outcomes[self.slot].pop(0)
+            if isinstance(result, Exception):
+                raise result
+            return SimpleNamespace(embeddings=[SimpleNamespace(values=[1.0] + [0.0] * (embedding.VECTOR_DIMENSIONS - 1)) for _ in kwargs["contents"]])
+
+    genai = types.ModuleType("google.genai")
+    genai.Client = lambda api_key, **kwargs: SimpleNamespace(models=Models(key_to_slot[api_key]))
+    google = types.ModuleType("google")
+    google.__path__ = []
+    google.genai = genai
+    google_types = types.ModuleType("google.genai.types")
+    google_types.HttpOptions = lambda **kwargs: kwargs
+    google_types.HttpRetryOptions = lambda **kwargs: kwargs
+    google_types.EmbedContentConfig = lambda **kwargs: kwargs
+    monkeypatch.setitem(sys.modules, "google", google)
+    monkeypatch.setitem(sys.modules, "google.genai", genai)
+    monkeypatch.setitem(sys.modules, "google.genai.types", google_types)
+    monkeypatch.setenv("SLACK_API_KEY_1", "primary-test-key")
+    monkeypatch.setenv("SLACK_API_KEY_2", "secondary-test-key")
+    monkeypatch.setenv("EMBEDDING_MIN_INTERVAL_SECONDS", "0")
+    embedding._GEMINI_KEY_STATES.clear()
+    embedding._RECOVERY_STARTED_AT = None
+    embedding._DAILY_QUOTA_EXHAUSTED = False
+    embedding._LAST_EMBEDDING_AT = 0.0
+    return calls
+
+
+def _daily_error():
+    return FakeEmbeddingApiError(429, message="Daily quota exceeded for requests per day")
+
+
+def test_primary_key_success_does_not_call_secondary(monkeypatch):
+    calls = _install_dual_gemini(monkeypatch, {"primary": [object()], "secondary": [object()]})
+    vectors = embedding.generate_embeddings(["document text"])
+    assert len(vectors[0]) == 384
+    assert calls == {"primary": ["RETRIEVAL_DOCUMENT"], "secondary": []}
+
+
+def test_primary_daily_quota_falls_back_for_query_embeddings(monkeypatch):
+    calls = _install_dual_gemini(monkeypatch, {"primary": [_daily_error()], "secondary": [object()]})
+    vectors = embedding.generate_embeddings(["query text"], "RETRIEVAL_QUERY")
+    assert len(vectors) == 1 and len(vectors[0]) == 384
+    assert calls == {"primary": ["RETRIEVAL_QUERY"], "secondary": ["RETRIEVAL_QUERY"]}
+
+
+def test_primary_temporary_rate_limit_sets_cooldown_and_falls_back(monkeypatch):
+    monkeypatch.setenv("EMBEDDING_429_COOLDOWN_SECONDS", "20")
+    error = FakeEmbeddingApiError(429, retry_after=30, message="Requests per minute quota exceeded")
+    calls = _install_dual_gemini(monkeypatch, {"primary": [error], "secondary": [object()]})
+    embedding.generate_embeddings(["text"])
+    state = embedding._GEMINI_KEY_STATES["primary"]
+    assert state.unavailable_reason == "temporary"
+    assert state.unavailable_until >= time.monotonic() + 29
+    assert calls == {"primary": ["RETRIEVAL_DOCUMENT"], "secondary": ["RETRIEVAL_DOCUMENT"]}
+
+
+def test_both_daily_exhausted_raise_deferred_work_signal(monkeypatch):
+    calls = _install_dual_gemini(monkeypatch, {"primary": [_daily_error()], "secondary": [_daily_error()]})
+    with pytest.raises(embedding.EmbeddingUnavailableError) as raised:
+        embedding.generate_embeddings(["text"])
+    assert raised.value.daily_quota_exhausted is True
+    assert calls == {"primary": ["RETRIEVAL_DOCUMENT"], "secondary": ["RETRIEVAL_DOCUMENT"]}
+
+
+def test_invalid_primary_is_not_retried_and_secondary_handles_requests(monkeypatch):
+    invalid = FakeEmbeddingApiError(403, message="API key not valid")
+    calls = _install_dual_gemini(monkeypatch, {"primary": [invalid], "secondary": [object(), object()]})
+    embedding.generate_embeddings(["one"])
+    embedding.generate_embeddings(["two"])
+    assert calls["primary"] == ["RETRIEVAL_DOCUMENT"]
+    assert calls["secondary"] == ["RETRIEVAL_DOCUMENT", "RETRIEVAL_DOCUMENT"]
+
+
+def test_invalid_secondary_does_not_prevent_primary_recovery(monkeypatch):
+    calls = _install_dual_gemini(monkeypatch, {"primary": [object()], "secondary": [object()]})
+    embedding._GEMINI_KEY_STATES["secondary"] = embedding._GeminiKeyState(
+        fingerprint=hashlib.sha256(b"secondary-test-key").hexdigest(), invalid=True,
+    )
+    vectors = embedding.generate_embeddings(["text"])
+    assert len(vectors) == 1
+    assert calls == {"primary": ["RETRIEVAL_DOCUMENT"], "secondary": []}
+
+
+def test_primary_is_preferred_again_after_its_cooldown_expires(monkeypatch):
+    calls = _install_dual_gemini(monkeypatch, {"primary": [FakeEmbeddingApiError(429, retry_after=30), object()], "secondary": [object()]})
+    embedding.generate_embeddings(["first"])
+    embedding._GEMINI_KEY_STATES["primary"].unavailable_until = time.monotonic() - 1
+    embedding.generate_embeddings(["second"])
+    assert calls == {"primary": ["RETRIEVAL_DOCUMENT", "RETRIEVAL_DOCUMENT"], "secondary": ["RETRIEVAL_DOCUMENT"]}
+
+
+def test_primary_is_preferred_again_after_daily_quota_window(monkeypatch):
+    calls = _install_dual_gemini(monkeypatch, {"primary": [_daily_error(), object()], "secondary": [object()]})
+    embedding.generate_embeddings(["first"])
+    embedding._GEMINI_KEY_STATES["primary"].unavailable_until = time.monotonic() - 1
+    embedding.generate_embeddings(["second"])
+    assert calls == {"primary": ["RETRIEVAL_DOCUMENT", "RETRIEVAL_DOCUMENT"], "secondary": ["RETRIEVAL_DOCUMENT"]}
+
+
+def test_concurrent_calls_do_not_recall_daily_exhausted_primary(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    calls = _install_dual_gemini(monkeypatch, {"primary": [_daily_error()], "secondary": [object(), object()]})
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda text: embedding.generate_embeddings([text]), ["one", "two"]))
+    assert all(len(result[0]) == 384 for result in results)
+    assert len(calls["primary"]) == 1
+    assert len(calls["secondary"]) == 2
+
+
+def test_api_key_values_never_appear_in_embedding_logs_or_errors(monkeypatch, caplog):
+    primary_error = FakeEmbeddingApiError(403, message="API key not valid primary-test-key")
+    secondary_error = FakeEmbeddingApiError(403, message="API key not valid secondary-test-key")
+    _install_dual_gemini(monkeypatch, {"primary": [primary_error], "secondary": [secondary_error]})
+    with pytest.raises(embedding.EmbeddingUnavailableError) as raised:
+        embedding.generate_embeddings(["text"])
+    output = str(raised.value) + caplog.text
+    assert "primary-test-key" not in output
+    assert "secondary-test-key" not in output
+
+
 def test_embedding_succeeds_with_one_mocked_request(monkeypatch):
-    monkeypatch.setenv("GEMINI_API_KEY", "fake")
+    monkeypatch.setenv("SLACK_API_KEY_1", "fake")
     monkeypatch.setenv("EMBEDDING_MIN_INTERVAL_SECONDS", "0")
     models = _install_fake_gemini(monkeypatch, [object()])
     vectors = embedding.generate_embeddings(["text"])
@@ -366,21 +517,22 @@ def test_minimum_embedding_interval_is_enforced(monkeypatch):
     embedding._LAST_EMBEDDING_AT = 0.0
 
 
-@pytest.mark.parametrize("status", [503, 504])
-def test_gemini_does_not_repeat_non_429_errors(monkeypatch, status):
-    monkeypatch.setenv("GEMINI_API_KEY", "fake")
+@pytest.mark.parametrize("status", [500, 502, 503, 504])
+def test_gemini_overload_falls_back_to_secondary(monkeypatch, status):
+    monkeypatch.setenv("SLACK_API_KEY_1", "fake")
     monkeypatch.setenv("EMBEDDING_MIN_INTERVAL_SECONDS", "0")
     sleeps = []
     monkeypatch.setattr(embedding.time, "sleep", sleeps.append)
     models = _install_fake_gemini(monkeypatch, [FakeEmbeddingApiError(status), object()])
-    with pytest.raises(FakeEmbeddingApiError):
-        embedding._gemini_vectors(["text"], "RETRIEVAL_DOCUMENT")
-    assert models.calls == 1
+    monkeypatch.setenv("SLACK_API_KEY_2", "fake-secondary")
+    vectors = embedding._gemini_vectors(["text"], "RETRIEVAL_DOCUMENT")
+    assert len(vectors) == 1
+    assert models.calls == 2
     assert sleeps == []
 
 
 def test_gemini_does_not_retry_permanent_error(monkeypatch):
-    monkeypatch.setenv("GEMINI_API_KEY", "fake")
+    monkeypatch.setenv("SLACK_API_KEY_1", "fake")
     monkeypatch.setenv("EMBEDDING_MIN_INTERVAL_SECONDS", "0")
     models = _install_fake_gemini(monkeypatch, [FakeEmbeddingApiError(400)])
     with pytest.raises(FakeEmbeddingApiError):
@@ -462,7 +614,7 @@ def test_rate_limit_backoff_delays_other_embedding_callers(monkeypatch):
 
 
 def test_daily_quota_exhaustion_stops_without_cooldown_retry(monkeypatch):
-    monkeypatch.setenv("GEMINI_API_KEY", "fake")
+    monkeypatch.setenv("SLACK_API_KEY_1", "fake")
     monkeypatch.setenv("EMBEDDING_MIN_INTERVAL_SECONDS", "0")
     error = FakeEmbeddingApiError(429)
     error.message = "Daily quota exceeded for requests per day"
@@ -473,7 +625,7 @@ def test_daily_quota_exhaustion_stops_without_cooldown_retry(monkeypatch):
 
 
 def test_recovery_budget_stops_retries(monkeypatch):
-    monkeypatch.setenv("GEMINI_API_KEY", "fake")
+    monkeypatch.setenv("SLACK_API_KEY_1", "fake")
     monkeypatch.setenv("EMBEDDING_MIN_INTERVAL_SECONDS", "0")
     monkeypatch.setenv("EMBEDDING_MAX_RECOVERY_SECONDS", "0")
     models = _install_fake_gemini(monkeypatch, [FakeEmbeddingApiError(429), object()])
@@ -545,6 +697,43 @@ def test_failed_page_embedding_keeps_checkpoint_and_is_retried(monkeypatch):
     assert store.old_chunks == ["valid-existing-chunk"]
     assert old["document_id"] == "doc-1" and old["content_hash"] == "old-hash"
     assert decide_page_action(old, page) == "changed"
+
+
+def test_both_keys_unavailable_persist_chunks_without_replacing_indexed_data(monkeypatch):
+    retry_at = datetime.now(timezone.utc) + timedelta(hours=1)
+
+    class QueueStore(PageStore):
+        def __init__(self, old):
+            super().__init__(old)
+            self.jobs = []
+            self.cooldowns = []
+
+        def get_embedding_cooldown(self):
+            return None
+
+        def enqueue_embedding_job(self, *args):
+            self.jobs.append(args)
+
+        def set_embedding_cooldown(self, *args):
+            self.cooldowns.append(args)
+
+    monkeypatch.setattr(
+        ingestion, "generate_embeddings",
+        lambda *args: (_ for _ in ()).throw(embedding.EmbeddingUnavailableError(
+            "Gemini embedding keys unavailable", daily_quota_exhausted=True,
+            defer_work=True, retry_at=retry_at,
+        )),
+    )
+    old = _old_document()
+    store = QueueStore(old)
+    page = {"id": "1", "title": "Page", "version": 2, "updated_at": "2026-02-01T00:00:00Z", "status": "current"}
+    outcome, should_stop = _process_page("ENG", page, old, "changed", "https://example", "source-1", store, PageClient(), {})
+    assert outcome.pages_failed == 1 and not should_stop
+    assert len(store.jobs) == 1
+    assert store.jobs[0][2]["chunks"]
+    assert store.jobs[0][3] == retry_at
+    assert store.upserts == [] and store.replaced == []
+    assert store.old_chunks == ["valid-existing-chunk"]
 
 
 def test_legacy_pages_with_missing_or_stale_chunks_are_retried():

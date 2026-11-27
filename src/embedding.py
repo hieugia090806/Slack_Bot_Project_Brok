@@ -2,16 +2,19 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import math
 import os
+import random
 import re
 import time
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from typing import Iterable
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 logger = logging.getLogger(__name__)
 EMBEDDING_MODEL = "gemini-embedding-001"
@@ -27,6 +30,18 @@ _RECOVERY_EXHAUSTED = False
 _RECOVERY_EXHAUSTION_LOGGED = False
 _RECOVERY_429_COUNT = 0
 _DAILY_QUOTA_EXHAUSTED = False
+@dataclass
+class _GeminiKeyState:
+    """Process-local health and cooldown state for one configured key slot."""
+
+    fingerprint: str
+    invalid: bool = False
+    unavailable_until: float = 0.0
+    unavailable_reason: str = ""
+    failures: int = 0
+
+
+_GEMINI_KEY_STATES: dict[str, _GeminiKeyState] = {}
 _MANUAL_RECOVERY_SCOPES = 0
 _STANDALONE_RECOVERY_CALLS = 0
 EMBEDDING_CALL_COUNT = 0
@@ -58,11 +73,44 @@ def end_embedding_recovery_window() -> None:
             _DAILY_QUOTA_EXHAUSTED = False
 
 
+def _provider_error_text(exc: Exception) -> str:
+    """Collect provider error metadata for classification without logging it."""
+    parts = [str(exc), str(getattr(exc, "message", "")), str(getattr(exc, "status", ""))]
+    response = getattr(exc, "response", None)
+    if response is not None:
+        parts.append(str(getattr(response, "text", "")))
+        payload = None
+        try:
+            payload = response.json()
+        except Exception:
+            payload = getattr(response, "body", None)
+
+        def collect(value, depth=0):
+            if depth > 5 or value is None:
+                return
+            if isinstance(value, dict):
+                for item in value.values():
+                    collect(item, depth + 1)
+            elif isinstance(value, (list, tuple)):
+                for item in value:
+                    collect(item, depth + 1)
+            elif isinstance(value, str):
+                parts.append(value)
+            else:
+                parts.append(str(value))
+
+        collect(payload)
+    details = getattr(exc, "details", None)
+    if details:
+        parts.append(str(details))
+    return " ".join(part for part in parts if part)
+
+
 def _is_daily_quota_exhausted(exc: Exception) -> bool:
-    """Recognize explicit daily quota messages without logging provider details."""
-    message = " ".join((str(exc), str(getattr(exc, "message", "")), str(getattr(exc, "status", "")))).lower()
+    """Recognize explicit daily quota dimensions, not generic HTTP 429 errors."""
+    message = _provider_error_text(exc).lower()
     compact = re.sub(r"[^a-z0-9]", "", message)
-    return any(marker in compact for marker in ("dailyquota", "dailylimit", "perday", "requestsperday", "tokensperday"))
+    return any(marker in compact for marker in ("dailyquota", "dailylimit", "perday", "requestsperday", "tokensperday", "rpd"))
 
 
 def is_daily_quota_exhausted() -> bool:
@@ -73,13 +121,35 @@ def is_daily_quota_exhausted() -> bool:
 
 def next_daily_quota_reset() -> datetime:
     """Return the next Pacific midnight as an aware timestamp (DST-safe)."""
-    now = datetime.now(ZoneInfo("America/Los_Angeles"))
+    try:
+        pacific = ZoneInfo("America/Los_Angeles")
+    except ZoneInfoNotFoundError:
+        # Windows Python installations may omit the IANA database. Preserve
+        # Pacific DST semantics using the US transition dates in that case.
+        now_utc = datetime.now(timezone.utc)
+
+        def nth_sunday(year: int, month: int, occurrence: int) -> int:
+            first = datetime(year, month, 1).weekday()
+            first_sunday = 1 + (6 - first) % 7
+            return first_sunday + (occurrence - 1) * 7
+
+        start = datetime(now_utc.year, 3, nth_sunday(now_utc.year, 3, 2), 10, tzinfo=timezone.utc)
+        end = datetime(now_utc.year, 11, nth_sunday(now_utc.year, 11, 1), 9, tzinfo=timezone.utc)
+        offset = -7 if start <= now_utc < end else -8
+        pacific_now = now_utc + timedelta(hours=offset)
+        next_day = pacific_now.date().fromordinal(pacific_now.date().toordinal() + 1)
+        return datetime.combine(next_day, datetime.min.time(), tzinfo=timezone.utc) - timedelta(hours=offset)
+    now = datetime.now(pacific)
     next_day = now.date().fromordinal(now.date().toordinal() + 1)
-    return datetime.combine(next_day, datetime.min.time(), tzinfo=ZoneInfo("America/Los_Angeles")).astimezone(timezone.utc)
+    return datetime.combine(next_day, datetime.min.time(), tzinfo=pacific).astimezone(timezone.utc)
 
 
-def _embed_content_with_throttle(client, batch: list[str], task_type: str, types):
+def _embed_content_with_throttle(client, batch: list[str], task_type: str, types, *, key_slot: str | None = None, api_key: str | None = None):
     """Serialize requests, share 429 cooldowns, and enforce the request interval."""
+    if key_slot is not None:
+        if not api_key:
+            raise _GeminiKeyUnavailable(key_slot, "missing")
+        return _embed_content_for_key(client, batch, task_type, types, key_slot, api_key)
     global _LAST_EMBEDDING_AT, _EMBEDDING_NOT_BEFORE, _RECOVERY_STARTED_AT
     global _RECOVERY_EXHAUSTED, _RECOVERY_EXHAUSTION_LOGGED, _RECOVERY_429_COUNT, _DAILY_QUOTA_EXHAUSTED
     interval = max(0.0, float(os.getenv("EMBEDDING_MIN_INTERVAL_SECONDS", "1.0")))
@@ -197,12 +267,131 @@ def _retry_after_seconds(exc: Exception) -> float | None:
             return None
 
 
+class _GeminiKeyUnavailable(RuntimeError):
+    """Internal signal that a key slot is already cooling down or invalid."""
+
+    def __init__(self, key_slot: str, reason: str, retry_at: float = 0.0):
+        super().__init__(f"Gemini {key_slot} key unavailable ({reason})")
+        self.key_slot = key_slot
+        self.reason = reason
+        self.retry_at = retry_at
+
+
+def configured_gemini_keys() -> list[tuple[str, str]]:
+    """Return configured Gemini key slots in primary-first order."""
+    return [(slot, value) for slot, value in (
+        ("primary", os.getenv("SLACK_API_KEY_1", "").strip()),
+        ("secondary", os.getenv("SLACK_API_KEY_2", "").strip()),
+    ) if value]
+
+
+def _key_state_locked(key_slot: str, api_key: str) -> _GeminiKeyState:
+    fingerprint = hashlib.sha256(api_key.encode("utf-8")).hexdigest()
+    state = _GEMINI_KEY_STATES.get(key_slot)
+    if state is None or state.fingerprint != fingerprint:
+        state = _GeminiKeyState(fingerprint=fingerprint)
+        _GEMINI_KEY_STATES[key_slot] = state
+    elif state.unavailable_until and state.unavailable_until <= time.monotonic():
+        state.unavailable_until = 0.0
+        state.unavailable_reason = ""
+    return state
+
+
+def _classify_gemini_error(exc: Exception) -> str:
+    """Classify provider errors without treating every 429 as a daily limit."""
+    status = _exception_status(exc)
+    compact = re.sub(r"[^a-z0-9]", "", _provider_error_text(exc).lower())
+    if _is_daily_quota_exhausted(exc):
+        return "daily_quota"
+    invalid_markers = ("apikeyinvalid", "invalidapikey", "apikeynotvalid", "keyisinvalid", "invalidcredential")
+    if status in (401, 403) or any(marker in compact for marker in invalid_markers):
+        return "invalid_key"
+    if status == 429 or status in (500, 502, 503, 504):
+        return "temporary"
+    if status == 400:
+        return "bad_request"
+    return "other"
+
+
+def _daily_quota_delay(exc: Exception) -> float:
+    """Use provider Retry-After when present, otherwise next Pacific midnight."""
+    retry_after = _retry_after_seconds(exc)
+    if retry_after is not None:
+        return max(1.0, retry_after)
+    return max(1.0, (next_daily_quota_reset() - datetime.now(timezone.utc)).total_seconds())
+
+
+def _mark_key_error_locked(key_slot: str, api_key: str, exc: Exception) -> str:
+    """Update one key's availability state while the embedding lock is held."""
+    global _RECOVERY_STARTED_AT, _RECOVERY_429_COUNT
+    state = _key_state_locked(key_slot, api_key)
+    category = _classify_gemini_error(exc)
+    now = time.monotonic()
+    if category == "daily_quota":
+        state.unavailable_reason = category
+        state.unavailable_until = now + _daily_quota_delay(exc)
+    elif category == "invalid_key":
+        state.invalid = True
+        state.unavailable_reason = category
+        state.unavailable_until = 0.0
+    elif category == "temporary":
+        state.failures += 1
+        if _RECOVERY_STARTED_AT is None:
+            _RECOVERY_STARTED_AT = now
+        status = _exception_status(exc)
+        if status == 429:
+            _RECOVERY_429_COUNT += 1
+            base = max(0.0, float(os.getenv("EMBEDDING_429_COOLDOWN_SECONDS", "10")))
+        else:
+            base = max(0.0, float(os.getenv("EMBEDDING_RETRY_BASE_SECONDS", "1")))
+        max_recovery = max(0.0, float(os.getenv("EMBEDDING_MAX_RECOVERY_SECONDS", "300")))
+        backoff = min(base * (2 ** min(state.failures - 1, 12)), max_recovery)
+        backoff += random.uniform(0.0, min(1.0, backoff * 0.2))
+        retry_after = _retry_after_seconds(exc) or 0.0
+        state.unavailable_until = now + max(backoff, retry_after)
+        state.unavailable_reason = "temporary"
+    return category
+
+
+def _embed_content_for_key(client, batch: list[str], task_type: str, types, key_slot: str, api_key: str):
+    """Call Gemini under the shared serialized gate and update this key's state."""
+    global _LAST_EMBEDDING_AT
+    interval = max(0.0, float(os.getenv("EMBEDDING_MIN_INTERVAL_SECONDS", "1.0")))
+    with _EMBEDDING_LOCK:
+        state = _key_state_locked(key_slot, api_key)
+        now = time.monotonic()
+        if state.invalid:
+            raise _GeminiKeyUnavailable(key_slot, "invalid")
+        if state.unavailable_until > now:
+            raise _GeminiKeyUnavailable(key_slot, state.unavailable_reason, state.unavailable_until)
+        wait_seconds = max(0.0, interval - (now - _LAST_EMBEDDING_AT))
+        if wait_seconds:
+            time.sleep(wait_seconds)
+        _LAST_EMBEDDING_AT = time.monotonic()
+        try:
+            response = client.models.embed_content(
+                model=EMBEDDING_MODEL, contents=batch,
+                config=types.EmbedContentConfig(output_dimensionality=VECTOR_DIMENSIONS, task_type=task_type),
+            )
+        except Exception as exc:
+            category = _mark_key_error_locked(key_slot, api_key, exc)
+            logger.warning("Gemini embedding key unavailable slot=%s status=%s category=%s", key_slot, _exception_status(exc), category)
+            raise
+        state.failures = 0
+        if state.unavailable_reason == "temporary":
+            state.unavailable_until = 0.0
+            state.unavailable_reason = ""
+        return response
+
+
 class EmbeddingUnavailableError(RuntimeError):
     """Gemini embedding service could not produce a valid vector batch."""
 
-    def __init__(self, message: str, *, daily_quota_exhausted: bool = False):
+    def __init__(self, message: str, *, daily_quota_exhausted: bool = False, defer_work: bool = False, retry_at: datetime | None = None):
         super().__init__(message)
         self.daily_quota_exhausted = daily_quota_exhausted
+        self.defer_work = defer_work
+        self.retry_at = retry_at
 
 
 def reset_embedding_call_count() -> None:
@@ -277,38 +466,121 @@ def _local_embedding(text: str) -> list[float]:
 
 
 def _gemini_vectors(texts: list[str], task_type: str) -> list[list[float]]:
-    """Call Gemini with a shared 429 cooldown and bounded recovery window."""
+    """Embed with ordered primary/secondary keys and independent cooldown state."""
+    global _DAILY_QUOTA_EXHAUSTED
     from google import genai
     from google.genai import types
 
-    api_key = os.getenv("SLACK_API_KEY") or os.getenv("GEMINI_API_KEY")
-    client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=15000, retry_options=types.HttpRetryOptions(attempts=1)))
+    keys = configured_gemini_keys()
+    if not keys:
+        raise RuntimeError("Gemini credentials missing")
+    clients = {}
     results: list[list[float]] = []
     for start in range(0, len(texts), EMBEDDING_BATCH_SIZE):
         batch = texts[start:start + EMBEDDING_BATCH_SIZE]
         while True:
-            try:
-                response = _embed_content_with_throttle(client, batch, task_type, types)
+            available: list[tuple[str, str]] = []
+            has_daily_block = False
+            with _EMBEDDING_LOCK:
+                now = time.monotonic()
+                recovery_started = _RECOVERY_STARTED_AT
+                max_recovery = max(0.0, float(os.getenv("EMBEDDING_MAX_RECOVERY_SECONDS", "300")))
+                recovery_expired = recovery_started is not None and now - recovery_started >= max_recovery
+                for slot, key in keys:
+                    state = _key_state_locked(slot, key)
+                    if state.invalid:
+                        continue
+                    if recovery_expired and state.failures:
+                        continue
+                    if state.unavailable_until > now:
+                        has_daily_block = has_daily_block or state.unavailable_reason == "daily_quota"
+                        continue
+                    available.append((slot, key))
+
+            embedded = False
+            for key_index, (slot, key) in enumerate(available):
+                logger.info("Gemini embedding key selected slot=%s", slot)
+                client = clients.get(slot)
+                if client is None:
+                    try:
+                        client = genai.Client(
+                            api_key=key,
+                            http_options=types.HttpOptions(timeout=15000, retry_options=types.HttpRetryOptions(attempts=1)),
+                        )
+                        clients[slot] = client
+                    except Exception as exc:
+                        category = _classify_gemini_error(exc)
+                        with _EMBEDDING_LOCK:
+                            category = _mark_key_error_locked(slot, key, exc)
+                        if category in {"bad_request", "other"}:
+                            raise
+                        has_daily_block = has_daily_block or category == "daily_quota"
+                        continue
+                try:
+                    response = _embed_content_with_throttle(
+                        client, batch, task_type, types, key_slot=slot, api_key=key,
+                    )
+                except _GeminiKeyUnavailable:
+                    continue
+                except Exception as exc:
+                    category = _classify_gemini_error(exc)
+                    if category in {"bad_request", "other"}:
+                        raise
+                    has_daily_block = has_daily_block or category == "daily_quota"
+                    if (
+                        slot == "primary"
+                        and category == "daily_quota"
+                        and any(next_slot == "secondary" for next_slot, _ in available[key_index + 1:])
+                    ):
+                        logger.info("Primary Gemini key daily quota exhausted; attempting secondary key")
+                    continue
                 if not response.embeddings or len(response.embeddings) != len(batch):
                     raise RuntimeError("Gemini returned an incomplete embedding batch")
                 results.extend(_normalize(item.values) for item in response.embeddings)
+                logger.info("Gemini embedding succeeded slot=%s", slot)
+                with _EMBEDDING_LOCK:
+                    _DAILY_QUOTA_EXHAUSTED = False
+                embedded = True
                 break
-            except Exception as exc:
-                status = _exception_status(exc)
-                if status != 429:
-                    raise
-                if getattr(exc, "daily_quota_exhausted", False) or _is_daily_quota_exhausted(exc):
-                    logger.error("Daily Gemini quota exhausted")
-                    logger.warning("Deferring remaining embedding work")
-                    raise
-                cooldown = float(getattr(exc, "cooldown_seconds", os.getenv("EMBEDDING_429_COOLDOWN_SECONDS", "10")))
-                if getattr(exc, "recovery_429_count", 1) == 1:
-                    logger.warning("Gemini rate limited. Global cooldown: %.0f seconds", cooldown)
-                else:
-                    logger.warning("Gemini still rate limited. Starting another cooldown: %.0f seconds", cooldown)
-                if getattr(exc, "recovery_budget_exhausted", False):
-                    raise
-                # The next pass waits on the shared cooldown in the request gate.
+            if embedded:
+                break
+
+            with _EMBEDDING_LOCK:
+                now = time.monotonic()
+                cooldowns = [
+                    state.unavailable_until
+                    for slot, key in keys
+                    for state in [_key_state_locked(slot, key)]
+                    if not state.invalid and state.unavailable_until > now and state.unavailable_reason == "temporary"
+                ]
+                has_daily_block = has_daily_block or any(
+                    state.unavailable_reason == "daily_quota" and state.unavailable_until > now
+                    for slot, key in keys
+                    for state in [_key_state_locked(slot, key)]
+                )
+                recovery_started = _RECOVERY_STARTED_AT
+            max_recovery = max(0.0, float(os.getenv("EMBEDDING_MAX_RECOVERY_SECONDS", "300")))
+            wait_seconds = max(0.0, min(cooldowns) - time.monotonic()) if cooldowns else 0.0
+            elapsed = time.monotonic() - recovery_started if recovery_started is not None else 0.0
+            if cooldowns and wait_seconds <= max(0.0, max_recovery - elapsed):
+                logger.info("Gemini keys cooling down; waiting before bounded retry")
+                time.sleep(wait_seconds)
+                continue
+            if has_daily_block:
+                with _EMBEDDING_LOCK:
+                    _DAILY_QUOTA_EXHAUSTED = True
+                logger.error("All usable Gemini embedding keys are unavailable; daily quota blocks at least one key")
+                logger.warning("Deferring remaining embedding work")
+            if has_daily_block:
+                retry_at = next_daily_quota_reset()
+            elif cooldowns:
+                retry_at = datetime.now(timezone.utc) + timedelta(seconds=max(1.0, wait_seconds))
+            else:
+                retry_at = datetime.now(timezone.utc) + timedelta(seconds=max(60, int(os.getenv("EMBEDDING_KEY_UNAVAILABLE_RETRY_SECONDS", "3600"))))
+            raise EmbeddingUnavailableError(
+                "Gemini embedding keys unavailable", daily_quota_exhausted=has_daily_block,
+                defer_work=True, retry_at=retry_at,
+            )
     if len(results) != len(texts):
         raise RuntimeError("Embedding result count mismatch")
     return results
@@ -331,14 +603,16 @@ def generate_embeddings(texts: list[str], task_type: str = "RETRIEVAL_DOCUMENT")
             _STANDALONE_RECOVERY_CALLS += 1
             standalone_scope = True
         EMBEDDING_CALL_COUNT += 1
-    has_key = bool(os.getenv("SLACK_API_KEY") or os.getenv("GEMINI_API_KEY"))
+    has_key = bool(configured_gemini_keys())
     try:
         if not has_key:
             raise RuntimeError("Gemini credentials missing")
         return _gemini_vectors(texts, task_type)
     except Exception as exc:
+        if isinstance(exc, EmbeddingUnavailableError):
+            raise
         if getattr(exc, "daily_quota_exhausted", False) or _DAILY_QUOTA_EXHAUSTED:
-            raise EmbeddingUnavailableError("Daily Gemini quota exhausted", daily_quota_exhausted=True) from exc
+            raise EmbeddingUnavailableError("Daily Gemini quota exhausted", daily_quota_exhausted=True, defer_work=True, retry_at=next_daily_quota_reset()) from exc
         if os.getenv("ALLOW_LOCAL_EMBEDDINGS", "false").lower() != "true":
             logger.warning("Embedding unavailable; local fallback disabled")
             raise EmbeddingUnavailableError("Embedding service unavailable") from exc

@@ -9,7 +9,7 @@ import time
 from typing import Any
 
 from src.db import StoreUnavailableError
-from src.embedding import EmbeddingUnavailableError
+from src.embedding import EmbeddingUnavailableError, configured_gemini_keys
 from src.permissions import PermissionContext, get_permission_service
 from src.sanitization import sanitize_and_mask
 from src.vector_store import get_vector_store
@@ -50,7 +50,8 @@ def _gemini_answer(query: str, matches: list[dict[str, Any]]) -> str:
     from google import genai
     from google.genai import types
 
-    api_key = os.getenv("SLACK_API_KEY") or os.getenv("GEMINI_API_KEY")
+    keys = configured_gemini_keys()
+    api_key = keys[0][1] if keys else ""
     if not api_key:
         raise RuntimeError("Gemini credentials missing")
     context = "\n\n".join(
@@ -88,7 +89,8 @@ def _gemini_answer(query: str, matches: list[dict[str, Any]]) -> str:
 
 def check_gemini_connectivity() -> dict[str, str]:
     """Probe configured answer models without logging credentials or bodies."""
-    api_key = os.getenv("SLACK_API_KEY") or os.getenv("GEMINI_API_KEY")
+    keys = configured_gemini_keys()
+    api_key = keys[0][1] if keys else ""
     if not api_key:
         return {model: "NO_API_KEY" for model in GEMINI_CHAT_MODELS}
     try:
