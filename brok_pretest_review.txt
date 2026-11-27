@@ -1,0 +1,1893 @@
+
+
+========================================
+FILE: src\ingestion.py
+========================================
+
+"""Incremental Confluence synchronization into normalized document tables."""
+from __future__ import annotations
+
+import hashlib
+import logging
+import os
+import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any
+
+from src.confluence_client import ConfluenceClient, ConfluenceRequestError
+from src.embedding import CHUNK_OVERLAP, EMBEDDING_MODEL, EmbeddingUnavailableError, begin_embedding_recovery_window, chunk_text, end_embedding_recovery_window, generate_embeddings, is_daily_quota_exhausted, next_daily_quota_reset
+from src.sanitization import sanitize_and_mask
+from src.space_config import get_target_spaces
+from src.vector_store import InMemoryVectorStore, PostgresVectorStore, get_vector_store
+
+logger = logging.getLogger(__name__)
+_HISTORICAL = re.compile(r"\b(?:archived|superseded|legacy)\b", re.IGNORECASE)
+_SYNC_LOCK = threading.Lock()
+
+
+@dataclass
+class SyncResult:
+    """Counters and a concise human-readable outcome for one synchronization."""
+
+    spaces: list[str] = field(default_factory=list)
+    pages_checked: int = 0
+    new: int = 0
+    changed: int = 0
+    unchanged: int = 0
+    archived: int = 0
+    deleted: int = 0
+    errors: int = 0
+    chunks_upserted: int = 0
+    duration: float = 0.0
+    restricted: int = 0
+    unrestricted: int = 0
+    unknown: int = 0
+    restrictions_updated: int = 0
+    pages_failed: int = 0
+    skipped: bool = False
+    skip_reason: str | None = None
+    status: str = "running"
+    workspace_statuses: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def summary(self) -> str:
+        """Format the result without returning source content."""
+        if self.skipped and self.skip_reason == "sync already running":
+            return "A sync is already running; nothing was started."
+        if self.skipped and self.skip_reason == "no spaces configured":
+            return "Sync skipped: no spaces configured."
+        if self.workspace_statuses:
+            states = ", ".join(f"{space}={status}" for space, status in self.workspace_statuses.items())
+            return f"Sync finished: {states}; {self.errors} errors, {self.pages_failed} pages failed."
+        if not self.errors and not self.new and not self.changed and not self.archived and not self.deleted:
+            return f"Everything is already up to date ({self.pages_checked} pages checked, 0 changed; restrictions updated={self.restrictions_updated})."
+        return (
+            f"Sync complete: {self.pages_checked} pages checked; {self.new} new, {self.changed} changed, "
+            f"{self.unchanged} unchanged, {self.archived} archived, {self.deleted} deleted, "
+            f"{self.errors} errors; {self.chunks_upserted} chunks indexed; restrictions updated={self.restrictions_updated}."
+        )
+
+
+def _timestamp(value: Any) -> datetime | None:
+    """Normalize API strings and database datetimes for freshness comparison."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.astimezone(timezone.utc) if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    return parsed.astimezone(timezone.utc) if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def decide_page_action(existing: dict[str, Any] | None, page: dict[str, Any], full: bool = False) -> str:
+    """Pure incremental decision helper used by sync and offline tests."""
+    status = str(page.get("status", "current")).lower()
+    if status == "archived":
+        return "archive" if existing and existing.get("lifecycle_status") != "archived" else "unchanged"
+    if existing is None:
+        return "new"
+    if existing.get("lifecycle_status") == "archived":
+        return "changed"
+    if full:
+        return "changed"
+    if existing.get("lifecycle_status") == "active":
+        try:
+            chunk_count = int(existing.get("chunk_count", -1))
+            source_version = int(existing.get("source_version") or 1)
+            chunk_version = int(existing.get("chunk_source_version")) if existing.get("chunk_source_version") is not None else None
+        except (TypeError, ValueError):
+            chunk_count, source_version, chunk_version = -1, 1, None
+        empty_content_hash = hashlib.sha256(b"").hexdigest()
+        missing_chunks = chunk_count == 0 and existing.get("content_hash") != empty_content_hash
+        stale_chunks = chunk_version is not None and chunk_version < source_version
+        if missing_chunks or stale_chunks:
+            return "changed"
+    version = int(page.get("version") or 1)
+    old_version = int(existing.get("source_version") or 1)
+    updated = _timestamp(page.get("updated_at"))
+    old_updated = _timestamp(existing.get("source_updated_at"))
+    if version > old_version or (updated and old_updated and updated > old_updated):
+        return "changed"
+    return "unchanged"
+
+
+def documents_to_prune(existing_ids: set[str], listed_ids: set[str], listing_complete: bool) -> set[str]:
+    """Return absent document IDs only when both status listings completed."""
+    if not listing_complete:
+        return set()
+    return existing_ids - listed_ids
+
+
+def _historical(title: str, body: str = "") -> bool:
+    """Return whether a title/body carries an archive marker."""
+    return bool(_HISTORICAL.search(f"{title}\n{body}"))
+
+
+def _chunks_for_page(page: dict[str, Any], metadata: dict[str, Any], embedded=None) -> list[dict[str, Any]]:
+    """Build complete chunk metadata from text and optional precomputed vectors."""
+    if embedded is None:
+        text_chunks = chunk_text(page["text"], overlap=CHUNK_OVERLAP)
+        vectors = generate_embeddings(text_chunks, "RETRIEVAL_DOCUMENT")
+    else:
+        text_chunks, vectors = embedded
+    output = []
+    for index, (content, vector) in enumerate(zip(text_chunks, vectors)):
+        output.append({
+            "content": content, "chunk_index": index, "embedding": vector,
+            "metadata": {**metadata, "chunk_index": index, "embedding_model": EMBEDDING_MODEL},
+        })
+    return output
+
+
+def _page_metadata(base_url: str, space_key: str, page: dict[str, Any], restrictions: bool | None, document_id, source_id) -> dict[str, Any]:
+    """Build all provenance fields consumed by retrieval and permission checks."""
+    return {
+        "document_id": str(document_id), "source_id": str(source_id), "page_id": str(page["id"]),
+        "title": page.get("title", "Untitled"),
+        "url": f"{base_url}/spaces/{space_key}/pages/{page['id']}",
+        "space_key": space_key, "source_version": int(page.get("version") or 1),
+        "source_updated_at": page.get("updated_at"),
+        "has_restrictions": restrictions if restrictions is not None else True,
+        "restriction_state": "restricted" if restrictions is True else "unrestricted" if restrictions is False else "unknown",
+        "embedding_model": EMBEDDING_MODEL,
+    }
+
+
+def _sync_space_dry_run(space_key: str, *, store, client, full: bool = False, only_page_id: str | None = None) -> SyncResult:
+    """List and classify pages without body reads, embeddings, or writes."""
+    result = SyncResult(spaces=[space_key])
+    started = time.monotonic()
+    try:
+        space_id = client.get_space_id(space_key)
+        current_pages, current_complete = client.list_pages(space_id, "current")
+        archived_pages, archived_complete = client.list_pages(space_id, "archived")
+        if not current_complete or not archived_complete:
+            result.errors += 1
+            return result
+        page_list = current_pages + archived_pages
+        if only_page_id is not None:
+            page_list = [page for page in page_list if str(page.get("id")) == only_page_id]
+        existing = store.get_documents_for_space(space_key)
+        restriction_cache: dict[str, bool | None] = {}
+        restriction_pages: list[tuple[str, dict[str, Any]]] = []
+        for page in page_list:
+            page_id = str(page.get("id", ""))
+            if not page_id:
+                result.errors += 1
+                continue
+            result.pages_checked += 1
+            old = existing.get(page_id)
+            action = decide_page_action(old, page, full)
+            if str(page.get("status", "current")).lower() == "archived":
+                if action == "archive":
+                    result.archived += 1
+                else:
+                    result.unchanged += 1
+                continue
+            if action == "unchanged":
+                result.unchanged += 1
+            elif action == "new":
+                result.new += 1
+            else:
+                result.changed += 1
+            restriction_pages.append((page_id, page))
+        def read_restriction(page_id: str) -> tuple[str, bool | None]:
+            return page_id, client.get_page_restrictions(page_id, restriction_cache)
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            futures = [executor.submit(read_restriction, page_id) for page_id, _ in restriction_pages]
+            for future in as_completed(futures):
+                try:
+                    _, state = future.result()
+                except Exception:
+                    state = None
+                if state is True:
+                    result.restricted += 1
+                elif state is False:
+                    result.unrestricted += 1
+                else:
+                    result.unknown += 1
+                checked = result.restricted + result.unrestricted + result.unknown
+                if checked % 25 == 0 or checked == len(restriction_pages):
+                    logger.info("Dry-run restrictions space=%s checked=%d/%d restricted=%d unrestricted=%d unknown=%d", space_key, checked, len(restriction_pages), result.restricted, result.unrestricted, result.unknown)
+        result.deleted = len(documents_to_prune(set(existing), {str(row.get("id")) for row in page_list}, True))
+    except Exception as exc:
+        result.errors += 1
+        logger.warning("Space dry-run failed space_key=%s reason=%s", space_key, type(exc).__name__)
+    finally:
+        result.duration = time.monotonic() - started
+        result.status = "dry_run" if result.errors == 0 else "failed"
+    return result
+
+
+def _process_page(
+    space_key: str,
+    page: dict[str, Any],
+    old: dict[str, Any] | None,
+    action: str,
+    base_url: str,
+    source_id,
+    store,
+    client,
+    restriction_cache: dict[str, bool | None],
+) -> tuple[SyncResult, bool]:
+    """Process and commit one page independently; return counters and embedding failure state."""
+    outcome = SyncResult()
+    page_id = str(page.get("id", ""))
+    if not page_id:
+        outcome.errors += 1
+        outcome.pages_failed += 1
+        return outcome, False
+    try:
+        if str(page.get("status", "current")).lower() == "archived":
+            if old and old.get("lifecycle_status") != "archived":
+                store.set_document_status(old["document_id"], "archived")
+                store.replace_document_chunks(old["document_id"], source_id, space_key, [])
+                outcome.archived += 1
+            else:
+                outcome.unchanged += 1
+            return outcome, False
+        if action == "unchanged":
+            outcome.unchanged += 1
+            if os.getenv("SYNC_REFRESH_RESTRICTIONS", "true").lower() == "true" and old and old.get("lifecycle_status") == "active":
+                state = client.get_page_restrictions(page_id, restriction_cache)
+                if state is True:
+                    outcome.restricted += 1
+                elif state is False:
+                    outcome.unrestricted += 1
+                else:
+                    outcome.unknown += 1
+                effective = state if state is not None else True
+                patch = {"restriction_state": "restricted" if state is True else "unrestricted" if state is False else "unknown"}
+                if state is not None:
+                    patch["has_restrictions"] = effective
+                if state is None or old.get("has_restrictions") != effective:
+                    store.update_chunk_metadata(old["document_id"], patch)
+                    outcome.restrictions_updated += 1
+            return outcome, False
+
+        body = client.get_page_body(page_id)
+        cleaned = sanitize_and_mask(body)
+        if _historical(str(page.get("title", "")), cleaned):
+            document_id = old["document_id"] if old else store.upsert_document(
+                source_id, page_id, page.get("title", "Untitled"), int(page.get("version") or 1),
+                page.get("updated_at"), "superseded", hashlib.sha256(cleaned.encode()).hexdigest(),
+                f"{base_url}/spaces/{space_key}/pages/{page_id}",
+            )
+            store.set_document_status(document_id, "superseded")
+            store.replace_document_chunks(document_id, source_id, space_key, [])
+            outcome.archived += 1
+            return outcome, False
+
+        content_hash = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
+        if old and old.get("content_hash") == content_hash and old.get("lifecycle_status") == "active" and store.count_chunks(old["document_id"]) > 0:
+            state = client.get_page_restrictions(page_id, restriction_cache)
+            if state is True:
+                outcome.restricted += 1
+            elif state is False:
+                outcome.unrestricted += 1
+            else:
+                outcome.unknown += 1
+            metadata = {"title": page.get("title", "Untitled"), "source_version": int(page.get("version") or 1), "source_updated_at": page.get("updated_at"), "restriction_state": "restricted" if state is True else "unrestricted" if state is False else "unknown"}
+            if state is not None:
+                metadata["has_restrictions"] = state
+            store.update_chunk_metadata(old["document_id"], metadata)
+            store.update_document_version(old["document_id"], page.get("title", "Untitled"), int(page.get("version") or 1), page.get("updated_at"), "active", content_hash)
+            outcome.unchanged += 1
+            return outcome, False
+
+        restrictions = client.get_page_restrictions(page_id, restriction_cache)
+        if restrictions is True:
+            outcome.restricted += 1
+        elif restrictions is False:
+            outcome.unrestricted += 1
+        else:
+            outcome.unknown += 1
+        text_chunks = chunk_text(cleaned, overlap=CHUNK_OVERLAP)
+        page_info = {**page, "id": page_id}
+        pending_metadata = _page_metadata(base_url, space_key, page_info, restrictions, "", source_id)
+        pending_chunks = [
+            {"chunk_index": index, "content": text, "metadata": pending_metadata}
+            for index, text in enumerate(text_chunks)
+        ]
+        payload = {
+            "title": page.get("title", "Untitled"), "source_version": int(page.get("version") or 1),
+            "source_updated_at": page.get("updated_at"), "content_hash": content_hash,
+            "source_url": f"{base_url}/spaces/{space_key}/pages/{page_id}",
+            "space_key": space_key, "chunks": pending_chunks,
+        }
+        cooldown_until = store.get_embedding_cooldown()
+        if is_daily_quota_exhausted() or cooldown_until:
+            retry_at = cooldown_until or next_daily_quota_reset()
+            store.enqueue_embedding_job(source_id, page_id, payload, retry_at)
+            outcome.errors += 1
+            outcome.pages_failed += 1
+            logger.warning("Page queued for embedding after daily quota exhaustion page_id=%s", page_id)
+            return outcome, False
+        try:
+            vectors = generate_embeddings(text_chunks, "RETRIEVAL_DOCUMENT")
+        except EmbeddingUnavailableError as exc:
+            if not (getattr(exc, "daily_quota_exhausted", False) or is_daily_quota_exhausted()):
+                raise
+            retry_at = next_daily_quota_reset()
+            store.enqueue_embedding_job(source_id, page_id, payload, retry_at)
+            store.set_embedding_cooldown(retry_at)
+            outcome.errors += 1
+            outcome.pages_failed += 1
+            logger.warning("Page queued for embedding after daily quota exhaustion page_id=%s", page_id)
+            return outcome, False
+        document_id = store.upsert_document(source_id, page_id, page.get("title", "Untitled"), int(page.get("version") or 1), page.get("updated_at"), "active", content_hash, f"{base_url}/spaces/{space_key}/pages/{page_id}")
+        metadata = _page_metadata(base_url, space_key, {**page, "id": page_id}, restrictions, document_id, source_id)
+        if restrictions is None and old and isinstance(old.get("has_restrictions"), bool):
+            metadata["has_restrictions"] = old["has_restrictions"]
+        chunks = _chunks_for_page({"text": cleaned}, metadata, (text_chunks, vectors))
+        try:
+            outcome.chunks_upserted += store.replace_document_chunks(document_id, source_id, space_key, chunks)
+        except Exception:
+            # Chunk replacement is transactional; restore the prior document
+            # checkpoint so this page remains eligible for the next sync.
+            try:
+                if old:
+                    store.update_document_version(
+                        old["document_id"], old.get("title") or page.get("title", "Untitled"),
+                        int(old.get("source_version") or 1), old.get("source_updated_at"),
+                        old.get("lifecycle_status") or "active", old.get("content_hash"),
+                    )
+                else:
+                    store.delete_document(document_id)
+            except Exception:
+                logger.exception("Could not restore document checkpoint after chunk replacement failure page_id=%s", page_id)
+            raise
+        if action == "new":
+            outcome.new += 1
+        else:
+            outcome.changed += 1
+        return outcome, False
+    except EmbeddingUnavailableError:
+        outcome.errors += 1
+        outcome.pages_failed += 1
+        logger.warning("Page sync failed page_id=%s reason=embedding_unavailable", page_id)
+        return outcome, True
+    except Exception as exc:
+        outcome.errors += 1
+        outcome.pages_failed += 1
+        logger.warning("Page sync failed page_id=%s reason=%s", page_id, type(exc).__name__)
+        return outcome, False
+
+
+def _configured_and_indexed_spaces(store) -> list[str]:
+    """Combine environment-configured spaces with persisted Confluence sources."""
+    spaces = list(get_target_spaces())
+    try:
+        for source in store.list_sources():
+            if source.get("provider") == "confluence" and source.get("space_key") not in spaces:
+                spaces.append(source["space_key"])
+    except Exception:
+        logger.warning("Could not list persisted sources; using configured spaces")
+    return spaces
+
+
+def _finalize_stale_runs(store) -> None:
+    """Close abandoned running audit rows using the store's existing age threshold."""
+    marker = getattr(store, "mark_stale_sync_runs", None)
+    if marker is None:
+        return
+    try:
+        marker()
+    except Exception:
+        logger.warning("Could not finalize stale sync run records", exc_info=True)
+
+
+def _sync_space_impl(space_key: str, trigger: str = "manual", full: bool = False, *, store=None, client=None, only_page_id: str | None = None, dry_run: bool = False) -> SyncResult:
+    """Synchronize a space page by page so interrupted runs resume naturally."""
+    started = time.monotonic()
+    result = SyncResult(spaces=[space_key])
+    store = store or get_vector_store()
+    client = client or ConfluenceClient()
+    base_url = os.getenv("CONFLUENCE_URL", "").rstrip("/")
+    source_id = None if dry_run else store.upsert_source("confluence", space_key, base_url)
+    run_id = None if dry_run else store.start_sync_run(source_id, trigger)
+    # Keep failure as the exception/abort status; successful paths assign their
+    # final status below.  A pending state lets normal processing reach that
+    # assignment without masking the embedding-failure abort path.
+    run_status = "running"
+    try:
+        space_id = client.get_space_id(space_key)
+        current, current_complete = client.list_pages(space_id, "current")
+        archived, archived_complete = client.list_pages(space_id, "archived")
+        if only_page_id is not None:
+            current = [page for page in current if str(page.get("id")) == only_page_id]
+            archived = [page for page in archived if str(page.get("id")) == only_page_id]
+            if not current and not archived:
+                raise ConfluenceRequestError("page_not_found")
+        listing_complete = current_complete and archived_complete and only_page_id is None
+        existing = store.get_documents_for_source(source_id) if source_id is not None else store.get_documents_for_space(space_key)
+        restriction_cache: dict[str, bool | None] = {}
+        listed_ids: set[str] = set()
+        watermark: str | None = None
+        pages = current + archived
+        for page in pages:
+            page_id = str(page.get("id", ""))
+            if not page_id:
+                continue
+            listed_ids.add(page_id)
+            if page.get("updated_at") and (watermark is None or str(page["updated_at"]) > watermark):
+                watermark = str(page["updated_at"])
+        result.pages_checked = len(pages)
+        if dry_run:
+            for page in pages:
+                page_id = str(page.get("id", ""))
+                old = existing.get(page_id)
+                action = decide_page_action(old, page, full)
+                if str(page.get("status", "current")).lower() == "archived":
+                    result.archived += int(bool(old and old.get("lifecycle_status") != "archived"))
+                    result.unchanged += int(not old or old.get("lifecycle_status") == "archived")
+                    continue
+                local = SyncResult()
+                local.unchanged = int(action == "unchanged")
+                local.new = int(action == "new")
+                local.changed = int(action == "changed")
+                result.new += local.new
+                result.changed += local.changed
+                result.unchanged += local.unchanged
+                if local.unchanged:
+                    continue
+                state = client.get_page_restrictions(page_id, restriction_cache)
+                result.restricted += int(state is True)
+                result.unrestricted += int(state is False)
+                result.unknown += int(state is None)
+        else:
+            page_offset = 0
+            max_workers = min(4, max(1, int(os.getenv("SYNC_MAX_WORKERS", "1"))))
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                while page_offset < len(pages):
+                    batch = pages[page_offset:page_offset + max_workers]
+                    futures = {
+                        executor.submit(
+                            _process_page,
+                            space_key,
+                            page,
+                            existing.get(str(page.get("id", ""))),
+                            decide_page_action(existing.get(str(page.get("id", ""))), page, full),
+                            base_url,
+                            source_id,
+                            store,
+                            client,
+                            restriction_cache,
+                        ): page
+                        for page in batch
+                    }
+                    outcomes: list[tuple[dict[str, Any], SyncResult]] = []
+                    defer_remaining = False
+                    for future in as_completed(futures):
+                        try:
+                            local, should_defer = future.result()
+                            defer_remaining = defer_remaining or should_defer
+                        except Exception:
+                            local = SyncResult(errors=1, pages_failed=1)
+                        outcomes.append((futures[future], local))
+                    outcomes.sort(key=lambda item: pages.index(item[0]))
+                    for page, local in outcomes:
+                        for name in ("new", "changed", "unchanged", "archived", "deleted", "errors", "chunks_upserted", "restricted", "unrestricted", "unknown", "restrictions_updated", "pages_failed"):
+                            setattr(result, name, getattr(result, name) + getattr(local, name))
+                    page_offset += len(batch)
+                    checked = min(page_offset, len(pages))
+                    if checked % 25 < len(batch) or checked == len(pages):
+                        logger.info("Sync progress space=%s checked=%d/%d new=%d changed=%d unchanged=%d errors=%d", space_key, checked, len(pages), result.new, result.changed, result.unchanged, result.errors)
+                    if defer_remaining:
+                        # An embedding failure leaves the document checkpoint
+                        # untouched. Stop this space so remaining pages can be
+                        # retried by the next normal sync without more API calls.
+                        run_status = "failed"
+                    if run_status == "failed":
+                        break
+
+        if listing_complete and run_status != "failed":
+            to_prune = documents_to_prune(set(existing), listed_ids, listing_complete)
+            for page_id in to_prune if not dry_run else []:
+                store.delete_document(existing[page_id]["document_id"])
+                result.deleted += 1
+        elif only_page_id is None and not dry_run and run_status != "failed":
+            result.errors += 1
+            logger.warning("Space listing incomplete space_key=%s; stale documents retained", space_key)
+        if dry_run:
+            run_status = "dry_run"
+        elif run_status == "failed":
+            pass
+        elif result.errors:
+            run_status = "failed" if result.pages_checked and result.pages_failed >= result.pages_checked else "partial"
+        elif not (result.new or result.changed or result.archived or result.deleted):
+            run_status = "no_changes"
+        else:
+            run_status = "success"
+        if not dry_run and listing_complete and run_status in {"success", "no_changes"}:
+            store.update_source_sync(source_id, datetime.now(timezone.utc), watermark)
+        return result
+    except Exception as exc:
+        result.errors += 1
+        run_status = "failed"
+        logger.warning("Space sync failed space_key=%s reason=%s", space_key, type(exc).__name__)
+        return result
+    finally:
+        result.duration = time.monotonic() - started
+        result.status = run_status
+        try:
+            if run_id is not None:
+                store.finish_sync_run(run_id, run_status, result.pages_checked, result.new + result.changed, result.deleted + result.archived, result.chunks_upserted)
+        except Exception:
+            logger.warning("Could not finish sync run for space=%s", space_key, exc_info=True)
+        logger.info("Sync restrictions space=%s restricted=%d unrestricted=%d unknown=%d", space_key, result.restricted, result.unrestricted, result.unknown)
+
+
+def sync_space(space_key: str, trigger: str = "manual", full: bool = False, *, store=None, client=None, dry_run: bool = False) -> SyncResult:
+    """Synchronize one space under the shared process and database run guard."""
+    store = store or get_vector_store()
+    if not _SYNC_LOCK.acquire(blocking=False):
+        return SyncResult(spaces=[space_key], skipped=True, skip_reason="sync already running", status="skipped")
+    begin_embedding_recovery_window()
+    try:
+        _finalize_stale_runs(store)
+        if store.find_recent_running_run(30):
+            return SyncResult(spaces=[space_key], skipped=True, skip_reason="sync already running", status="skipped")
+        if dry_run:
+            return _sync_space_dry_run(space_key, store=store, client=client or ConfluenceClient(), full=full)
+        return _sync_space_impl(space_key, trigger, full, store=store, client=client, dry_run=dry_run)
+    finally:
+        end_embedding_recovery_window()
+        _SYNC_LOCK.release()
+
+
+def sync_all(trigger: str = "scheduled", full: bool = False, *, store=None, client=None, dry_run: bool = False) -> SyncResult:
+    """Synchronize configured and previously indexed spaces under process lock."""
+    started = time.monotonic()
+    aggregate = SyncResult()
+    store = store or get_vector_store()
+    if not _SYNC_LOCK.acquire(blocking=False):
+        aggregate.skipped = True
+        aggregate.skip_reason = "sync already running"
+        aggregate.status = "skipped"
+        return aggregate
+    begin_embedding_recovery_window()
+    try:
+        _finalize_stale_runs(store)
+        recent = store.find_recent_running_run(30)
+        if recent:
+            aggregate.skipped = True
+            aggregate.skip_reason = "sync already running"
+            aggregate.status = "skipped"
+            return aggregate
+        spaces = _configured_and_indexed_spaces(store)
+        aggregate.spaces = spaces
+        if not spaces:
+            aggregate.skipped = True
+            aggregate.skip_reason = "no spaces configured"
+            aggregate.status = "skipped"
+            return aggregate
+        for space in spaces:
+            try:
+                one = _sync_space_dry_run(space, store=store, client=client or ConfluenceClient(), full=full) if dry_run else _sync_space_impl(space, trigger, full, store=store, client=client)
+            except Exception as exc:
+                logger.warning("Workspace sync failed space_key=%s reason=%s", space, type(exc).__name__)
+                one = SyncResult(spaces=[space], errors=1, status="failed")
+            for name in ("pages_checked", "new", "changed", "unchanged", "archived", "deleted", "errors", "chunks_upserted", "restricted", "unrestricted", "unknown", "restrictions_updated"):
+                setattr(aggregate, name, getattr(aggregate, name) + getattr(one, name))
+            aggregate.pages_failed += one.pages_failed
+            aggregate.workspace_statuses[space] = one.status
+        statuses = set(aggregate.workspace_statuses.values())
+        aggregate.status = "failed" if statuses and statuses == {"failed"} else "partial" if statuses & {"failed", "partial"} else "no_changes" if statuses == {"no_changes"} else "success"
+        return aggregate
+    finally:
+        aggregate.duration = time.monotonic() - started
+        end_embedding_recovery_window()
+        _SYNC_LOCK.release()
+
+
+def sync_page(page_id_or_url: str, trigger: str = "page", full: bool = False, *, store=None, client=None) -> SyncResult:
+    """Synchronize the space containing a requested page URL or ID."""
+    client = client or ConfluenceClient()
+    page_id, space_key = client.parse_page_ref(page_id_or_url)
+    if space_key is None:
+        space_key = client.get_page_space_key(page_id)
+    store = store or get_vector_store()
+    if not _SYNC_LOCK.acquire(blocking=False):
+        return SyncResult(spaces=[space_key], skipped=True, skip_reason="sync already running", status="skipped")
+    begin_embedding_recovery_window()
+    try:
+        _finalize_stale_runs(store)
+        if store.find_recent_running_run(30):
+            return SyncResult(spaces=[space_key], skipped=True, skip_reason="sync already running", status="skipped")
+        return _sync_space_impl(space_key, trigger, full, store=store, client=client, only_page_id=page_id)
+    finally:
+        end_embedding_recovery_window()
+        _SYNC_LOCK.release()
+
+
+def ingest_local_docs(store=None, trigger: str = "manual") -> int:
+    """Backward-compatible wrapper around the database-backed incremental sync."""
+    result = sync_all(trigger=trigger, store=store)
+    if result.errors and not (result.new or result.changed or result.unchanged):
+        raise RuntimeError("Confluence sync failed")
+    return result.chunks_upserted
+
+
+def fetch_confluence_pages() -> list[dict[str, Any]]:
+    """Compatibility helper that fetches configured current page bodies."""
+    client = ConfluenceClient()
+    pages = []
+    for space in get_target_spaces():
+        try:
+            space_id = client.get_space_id(space)
+            entries, complete = client.list_pages(space_id, "current")
+            if not complete:
+                continue
+            for entry in entries:
+                body = sanitize_and_mask(client.get_page_body(entry["id"]))
+                restrictions = client.get_page_restrictions(entry["id"])
+                pages.append({"text": body, "metadata": _page_metadata(client.base_url, space, entry, restrictions, "", "")})
+        except Exception:
+            logger.warning("Confluence page fetch failed space=%s", space)
+    return pages
+
+
+def split_text(text: str, chunk_size: int = 512, chunk_overlap: int | None = None) -> list[str]:
+    """Compatibility wrapper using the shared chunk overlap setting."""
+    overlap = CHUNK_OVERLAP if chunk_overlap is None else chunk_overlap
+    return chunk_text(text, chunk_size, overlap)
+
+
+def chunk_documents(pages: list[dict[str, Any]], chunk_size: int = 512, chunk_overlap: int | None = None) -> list[dict[str, Any]]:
+    """Compatibility chunker; embedding is performed by the per-document sync path."""
+    chunks = []
+    for page in pages:
+        metadata = dict(page.get("metadata", {}))
+        for index, content in enumerate(split_text(page.get("text", ""), chunk_size, chunk_overlap)):
+            chunks.append({"content": content, "metadata": {**metadata, "chunk_index": index, "embedding_model": EMBEDDING_MODEL}})
+    return chunks
+
+
+========================================
+FILE: src\vector_store.py
+========================================
+
+"""Repository for the normalized Confluence knowledge schema."""
+from __future__ import annotations
+
+import json
+import logging
+import os
+from threading import RLock
+from typing import Any
+
+from src.db import StoreUnavailableError, cursor
+from src.embedding import EMBEDDING_MODEL, VECTOR_DIMENSIONS, generate_embeddings
+
+logger = logging.getLogger(__name__)
+
+
+def _vector_literal(values: list[float]) -> str:
+    """Validate and serialize one embedding for pgvector."""
+    if len(values) != VECTOR_DIMENSIONS:
+        raise ValueError(f"Embedding must contain exactly {VECTOR_DIMENSIONS} floats")
+    return "[" + ",".join(str(float(value)) for value in values) + "]"
+
+
+def _json(value: dict[str, Any]):
+    """Wrap a mapping for psycopg2 JSONB adaptation."""
+    from psycopg2.extras import Json
+
+    return Json(value)
+
+
+class InMemoryVectorStore:
+    """Small process-local store available only by explicit development opt-in."""
+
+    def __init__(self) -> None:
+        self.rows: list[dict[str, Any]] = []
+        self._lock = RLock()
+
+    @property
+    def document_count(self) -> int:
+        """Return the number of indexed local chunks."""
+        with self._lock:
+            return len(self.rows)
+
+    def add_documents(self, chunks: list[dict[str, Any]]) -> int:
+        """Append chunks to the local development store."""
+        with self._lock:
+            self.rows.extend(chunks)
+        return len(chunks)
+
+    def sync_space_documents(self, chunks: list[dict[str, Any]], space_key: str) -> int:
+        """Replace local chunks for one space."""
+        with self._lock:
+            self.rows = [row for row in self.rows if row.get("metadata", {}).get("space_key") != space_key]
+            self.rows.extend(chunks)
+        return len(chunks)
+
+    def search(self, query_text: str, top_k: int = 7, allowed_spaces: list[str] | None = None) -> list[dict[str, Any]]:
+        """Return local cosine-ranked chunks restricted to allowed spaces."""
+        if not allowed_spaces:
+            return []
+        query_vector = generate_embeddings([query_text], "RETRIEVAL_QUERY")[0]
+        matches = []
+        with self._lock:
+            rows = list(self.rows)
+        for row in rows:
+            metadata = row.get("metadata", {})
+            if metadata.get("space_key") not in allowed_spaces:
+                continue
+            vector = row.get("embedding")
+            if vector is None:
+                vector = generate_embeddings([row["content"]], "RETRIEVAL_DOCUMENT")[0]
+            score = sum(left * right for left, right in zip(query_vector, vector))
+            matches.append({"content": row["content"], "metadata": metadata, "score": score})
+        return sorted(matches, key=lambda match: match["score"], reverse=True)[:top_k]
+
+
+class PostgresVectorStore:
+    """PostgreSQL repository using parameterized SQL and normalized identifiers."""
+
+    def __init__(self, database_url: str | None = None) -> None:
+        self.database_url = database_url or os.getenv("DATABASE_URL")
+
+    @property
+    def document_count(self) -> int:
+        """Return the persisted chunk count."""
+        with cursor() as cur:
+            cur.execute("SELECT count(*) AS n FROM public.document_chunks")
+            return int(cur.fetchone()["n"])
+
+    def upsert_source(self, provider: str, space_key: str, base_url: str):
+        """Create or update a knowledge source and return its ID."""
+        with cursor() as cur:
+            cur.execute(
+                "INSERT INTO public.knowledge_sources(provider,space_key,base_url) VALUES(%s,%s,%s) "
+                "ON CONFLICT(provider,space_key) DO UPDATE SET base_url=EXCLUDED.base_url "
+                "RETURNING source_id", (provider, space_key, base_url),
+            )
+            return cur.fetchone()["source_id"]
+
+    def list_sources(self) -> list[dict[str, Any]]:
+        """List all indexed sources."""
+        with cursor() as cur:
+            cur.execute("SELECT * FROM public.knowledge_sources ORDER BY provider,space_key")
+            return cur.fetchall()
+
+    def update_source_sync(self, source_id, last_synced_at, watermark: str | None) -> None:
+        """Store successful sync freshness and source watermark."""
+        with cursor() as cur:
+            cur.execute(
+                "UPDATE public.knowledge_sources SET last_synced_at=%s,sync_watermark=%s WHERE source_id=%s",
+                (last_synced_at, watermark, source_id),
+            )
+
+    def enqueue_embedding_job(self, source_id, external_doc_id: str, payload: dict[str, Any], not_before=None) -> None:
+        """Persist locally chunked work without changing the currently indexed document."""
+        with cursor() as cur:
+            cur.execute(
+                "INSERT INTO public.embedding_jobs(source_id,external_doc_id,payload,status,next_attempt_at) "
+                "VALUES(%s,%s,%s::jsonb,'pending_embedding',COALESCE(%s,now())) "
+                "ON CONFLICT(source_id,external_doc_id) DO UPDATE SET payload=EXCLUDED.payload, "
+                "status='pending_embedding',next_attempt_at=EXCLUDED.next_attempt_at,last_error=NULL,lease_until=NULL,updated_at=now() "
+                "WHERE public.embedding_jobs.payload->>'content_hash' IS DISTINCT FROM EXCLUDED.payload->>'content_hash' "
+                "OR public.embedding_jobs.status IN ('failed','pending_embedding')",
+                (source_id, external_doc_id, json.dumps(payload, default=str), not_before),
+            )
+
+    def claim_embedding_job(self, lease_seconds: int = 240) -> dict[str, Any] | None:
+        """Atomically claim one eligible job under the singleton worker lease."""
+        with cursor() as cur:
+            cur.execute(
+                "UPDATE public.embedding_worker_state SET lease_until=now()+(%s * interval '1 second'), "
+                "last_worker_started_at=now(),last_worker_status='running' WHERE singleton=true "
+                "AND (lease_until IS NULL OR lease_until<now()) AND global_next_eligible_at<=now() RETURNING singleton",
+                (lease_seconds,),
+            )
+            if not cur.fetchone():
+                return None
+            cur.execute(
+                "WITH candidate AS (SELECT job_id FROM public.embedding_jobs WHERE status IN ('pending_embedding','partial','failed','embedding') "
+                "AND next_attempt_at<=now() AND (lease_until IS NULL OR lease_until<now()) ORDER BY created_at LIMIT 1 "
+                "FOR UPDATE SKIP LOCKED) UPDATE public.embedding_jobs j SET status='embedding',attempts=attempts+1, "
+                "lease_until=now()+(%s * interval '1 second'),updated_at=now() FROM candidate c WHERE j.job_id=c.job_id RETURNING j.*",
+                (lease_seconds,),
+            )
+            job = cur.fetchone()
+            if not job:
+                cur.execute("UPDATE public.embedding_worker_state SET lease_until=NULL,last_worker_status='idle' WHERE singleton=true")
+            return job
+
+    def defer_embedding_job(self, job_id, message: str, not_before, status: str = "pending_embedding") -> None:
+        """Return a claimed job to the durable queue after a recoverable failure."""
+        with cursor() as cur:
+            cur.execute(
+                "UPDATE public.embedding_jobs SET status=%s,next_attempt_at=%s,last_error=%s,lease_until=NULL,updated_at=now() WHERE job_id=%s",
+                (status, not_before, message[:1000], job_id),
+            )
+
+    def set_embedding_cooldown(self, not_before, status: str = "quota_wait") -> None:
+        """Persist the global embedding eligibility timestamp and release the worker lease."""
+        with cursor() as cur:
+            cur.execute(
+                "UPDATE public.embedding_worker_state SET global_next_eligible_at=%s,lease_until=NULL,last_worker_status=%s WHERE singleton=true",
+                (not_before, status),
+            )
+
+    def get_embedding_cooldown(self):
+        """Return the persisted global retry time only while it is still active."""
+        with cursor() as cur:
+            cur.execute("SELECT global_next_eligible_at FROM public.embedding_worker_state WHERE singleton=true AND global_next_eligible_at>now()")
+            row = cur.fetchone()
+            return row["global_next_eligible_at"] if row else None
+
+    def finish_embedding_job(self, job: dict[str, Any], vectors: list[list[float]]) -> int:
+        """Atomically replace indexed chunks, advance document metadata, and close the job."""
+        from psycopg2.extras import execute_values
+
+        payload = job["payload"] if isinstance(job["payload"], dict) else json.loads(job["payload"])
+        chunks = payload["chunks"]
+        if len(chunks) != len(vectors):
+            raise ValueError("Embedding result count mismatch")
+        with cursor(statement_timeout=int(os.getenv("SYNC_STATEMENT_TIMEOUT_SECONDS", "120")) * 1000) as cur:
+            cur.execute("SELECT payload->>'content_hash' AS content_hash FROM public.embedding_jobs WHERE job_id=%s FOR UPDATE", (job["job_id"],))
+            current_job = cur.fetchone()
+            if not current_job or current_job["content_hash"] != payload.get("content_hash"):
+                cur.execute("UPDATE public.embedding_worker_state SET lease_until=NULL,last_worker_status='idle' WHERE singleton=true")
+                return 0
+            cur.execute(
+                "INSERT INTO public.documents(source_id,external_doc_id,title,source_version,source_updated_at,lifecycle_status,content_hash,source_url) "
+                "VALUES(%s,%s,%s,%s,%s,'active',%s,%s) ON CONFLICT(source_id,external_doc_id) DO UPDATE SET "
+                "title=EXCLUDED.title,source_version=EXCLUDED.source_version,source_updated_at=EXCLUDED.source_updated_at, "
+                "lifecycle_status='active',content_hash=EXCLUDED.content_hash,source_url=EXCLUDED.source_url,indexed_at=now() RETURNING document_id",
+                (job["source_id"], job["external_doc_id"], payload["title"], payload["source_version"], payload.get("source_updated_at"), payload["content_hash"], payload["source_url"]),
+            )
+            document_id = cur.fetchone()["document_id"]
+            rows = []
+            for chunk, vector in zip(chunks, vectors):
+                metadata = dict(chunk["metadata"])
+                metadata.update(document_id=str(document_id), source_id=str(job["source_id"]), space_key=payload["space_key"], embedding_model=EMBEDDING_MODEL)
+                rows.append((document_id, job["source_id"], payload["space_key"], int(chunk["chunk_index"]), chunk["content"], _vector_literal(vector), _json(metadata)))
+            cur.execute("DELETE FROM public.document_chunks WHERE document_id=%s", (document_id,))
+            if rows:
+                execute_values(cur,
+                    "INSERT INTO public.document_chunks(document_id,source_id,space_key,chunk_index,content,embedding,metadata) VALUES %s "
+                    "ON CONFLICT(document_id,chunk_index) DO UPDATE SET content=EXCLUDED.content,embedding=EXCLUDED.embedding,metadata=EXCLUDED.metadata",
+                    rows, template="(%s,%s,%s,%s,%s,%s::vector,%s)", page_size=100)
+            cur.execute("UPDATE public.embedding_jobs SET status='indexed',lease_until=NULL,last_error=NULL,updated_at=now() WHERE job_id=%s", (job["job_id"],))
+            cur.execute("UPDATE public.embedding_worker_state SET lease_until=NULL,last_worker_status='idle' WHERE singleton=true")
+        return len(rows)
+
+    def release_embedding_worker(self, status: str = "idle") -> None:
+        """Release the singleton lease after an empty or failed worker tick."""
+        with cursor() as cur:
+            cur.execute("UPDATE public.embedding_worker_state SET lease_until=NULL,last_worker_status=%s WHERE singleton=true", (status,))
+
+    def get_documents_for_source(self, source_id) -> dict[str, dict[str, Any]]:
+        """Return source documents keyed by external page ID."""
+        with cursor() as cur:
+            cur.execute(
+                "SELECT d.external_doc_id,d.document_id,d.source_version,d.source_updated_at,d.lifecycle_status,d.content_hash,d.title,d.source_url,"
+                "COALESCE((SELECT bool_or((c.metadata->>'has_restrictions')::boolean) FROM public.document_chunks c WHERE c.document_id=d.document_id),true) AS has_restrictions,"
+                "(SELECT count(*) FROM public.document_chunks c WHERE c.document_id=d.document_id) AS chunk_count,"
+                "(SELECT max(CASE WHEN c.metadata->>'source_version' ~ '^[0-9]+$' THEN (c.metadata->>'source_version')::integer END) FROM public.document_chunks c WHERE c.document_id=d.document_id) AS chunk_source_version "
+                "FROM public.documents d WHERE d.source_id=%s", (source_id,),
+            )
+            return {row["external_doc_id"]: row for row in cur.fetchall()}
+
+    def get_documents_for_space(self, space_key: str) -> dict[str, dict[str, Any]]:
+        """Read indexed documents for a space without creating a source (dry-run)."""
+        with cursor() as cur:
+            cur.execute(
+                "SELECT d.external_doc_id,d.document_id,d.source_version,d.source_updated_at,d.lifecycle_status,d.content_hash,d.title,d.source_url,"
+                "COALESCE((SELECT bool_or((c.metadata->>'has_restrictions')::boolean) FROM public.document_chunks c WHERE c.document_id=d.document_id),true) AS has_restrictions,"
+                "(SELECT count(*) FROM public.document_chunks c WHERE c.document_id=d.document_id) AS chunk_count,"
+                "(SELECT max(CASE WHEN c.metadata->>'source_version' ~ '^[0-9]+$' THEN (c.metadata->>'source_version')::integer END) FROM public.document_chunks c WHERE c.document_id=d.document_id) AS chunk_source_version "
+                "FROM public.documents d JOIN public.knowledge_sources s ON s.source_id=d.source_id WHERE s.provider='confluence' AND upper(s.space_key)=upper(%s)",
+                (space_key,),
+            )
+            return {row["external_doc_id"]: row for row in cur.fetchall()}
+
+    def count_chunks(self, document_id) -> int:
+        """Return persisted chunk count for one document."""
+        with cursor() as cur:
+            cur.execute("SELECT count(*) AS n FROM public.document_chunks WHERE document_id=%s", (document_id,))
+            return int(cur.fetchone()["n"])
+
+    def get_document_statuses(self, document_ids: list[str]) -> dict[str, str]:
+        """Read lifecycle states for cited document IDs."""
+        if not document_ids:
+            return {}
+        with cursor() as cur:
+            cur.execute("SELECT document_id,lifecycle_status FROM public.documents WHERE document_id=ANY(%s::uuid[])", (document_ids,))
+            return {str(row["document_id"]): row["lifecycle_status"] for row in cur.fetchall()}
+
+    def count_chunks(self, document_id) -> int:
+        """Return persisted chunk count for one document."""
+        with cursor() as cur:
+            cur.execute("SELECT count(*) AS n FROM public.document_chunks WHERE document_id=%s", (document_id,))
+            return int(cur.fetchone()["n"])
+
+    def upsert_document(self, source_id, external_doc_id: str, title: str, source_version: int, source_updated_at, lifecycle_status: str, content_hash: str, source_url: str):
+        """Insert or update a Confluence document and return document_id."""
+        with cursor() as cur:
+            cur.execute(
+                "INSERT INTO public.documents(source_id,external_doc_id,title,source_version,source_updated_at,lifecycle_status,content_hash,source_url) "
+                "VALUES(%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(source_id,external_doc_id) DO UPDATE SET "
+                "title=EXCLUDED.title,source_version=EXCLUDED.source_version,source_updated_at=EXCLUDED.source_updated_at,"
+                "lifecycle_status=EXCLUDED.lifecycle_status,content_hash=EXCLUDED.content_hash,source_url=EXCLUDED.source_url,indexed_at=now() "
+                "RETURNING document_id",
+                (source_id, external_doc_id, title, source_version, source_updated_at, lifecycle_status, content_hash, source_url),
+            )
+            return cur.fetchone()["document_id"]
+
+    def update_document_version(self, document_id, title: str, source_version: int, source_updated_at, lifecycle_status: str, content_hash: str | None = None) -> None:
+        """Update document metadata without replacing existing chunks."""
+        with cursor() as cur:
+            cur.execute(
+                "UPDATE public.documents SET title=%s,source_version=%s,source_updated_at=%s,lifecycle_status=%s,"
+                "content_hash=COALESCE(%s,content_hash),indexed_at=now() WHERE document_id=%s",
+                (title, source_version, source_updated_at, lifecycle_status, content_hash, document_id),
+            )
+
+    def update_chunk_metadata(self, document_id, metadata_patch: dict[str, Any]) -> None:
+        """Merge page metadata into all existing chunks for a document."""
+        with cursor() as cur:
+            cur.execute(
+                "UPDATE public.document_chunks SET metadata=metadata || %s::jsonb WHERE document_id=%s",
+                (json.dumps(metadata_patch), document_id),
+            )
+
+    def set_document_status(self, document_id, lifecycle_status: str) -> None:
+        """Change lifecycle state while preserving the document record."""
+        with cursor() as cur:
+            cur.execute("UPDATE public.documents SET lifecycle_status=%s WHERE document_id=%s", (lifecycle_status, document_id))
+
+    def delete_document(self, document_id) -> None:
+        """Delete a document; its chunks cascade in the database."""
+        with cursor() as cur:
+            cur.execute("DELETE FROM public.documents WHERE document_id=%s", (document_id,))
+
+    def replace_document_chunks(self, document_id, source_id, space_key: str, chunks_with_embeddings: list[dict[str, Any]]) -> int:
+        """Replace chunks for a document atomically using batched execute_values."""
+        from psycopg2.extras import execute_values
+
+        rows = []
+        for chunk in chunks_with_embeddings:
+            metadata = dict(chunk["metadata"])
+            metadata.setdefault("document_id", str(document_id))
+            metadata.setdefault("source_id", str(source_id))
+            metadata.setdefault("space_key", space_key)
+            metadata.setdefault("embedding_model", EMBEDDING_MODEL)
+            rows.append((document_id, source_id, space_key, int(chunk["chunk_index"]), chunk["content"], _vector_literal(chunk["embedding"]), _json(metadata)))
+        with cursor(statement_timeout=int(os.getenv("SYNC_STATEMENT_TIMEOUT_SECONDS", "120")) * 1000) as cur:
+            cur.execute("DELETE FROM public.document_chunks WHERE document_id=%s", (document_id,))
+            if rows:
+                execute_values(
+                    cur,
+                    "INSERT INTO public.document_chunks(document_id,source_id,space_key,chunk_index,content,embedding,metadata) VALUES %s "
+                    "ON CONFLICT(document_id,chunk_index) DO UPDATE SET content=EXCLUDED.content,embedding=EXCLUDED.embedding,metadata=EXCLUDED.metadata",
+                    rows, template="(%s,%s,%s,%s,%s,%s::vector,%s)", page_size=100,
+                )
+        return len(rows)
+
+    def get_cached_permission(self, email: str, space_key: str):
+        """Fetch one cached permission row."""
+        with cursor() as cur:
+            cur.execute("SELECT * FROM public.user_space_permissions WHERE user_email=%s AND space_key=%s", (email, space_key))
+            return cur.fetchone()
+
+    def get_cached_permissions(self, email: str, space_keys: list[str]) -> dict[str, dict[str, Any]]:
+        """Fetch cached permission rows for all candidate spaces in one query."""
+        if not space_keys:
+            return {}
+        with cursor() as cur:
+            cur.execute("SELECT * FROM public.user_space_permissions WHERE user_email=%s AND space_key=ANY(%s::text[])", (email, space_keys))
+            return {row["space_key"]: row for row in cur.fetchall()}
+
+    def upsert_permission(self, email: str, space_key: str, can_read: bool, account_id: str | None, expires_at, source: str = "confluence_api") -> None:
+        """Insert or update a clean Confluence permission decision."""
+        with cursor() as cur:
+            cur.execute(
+                "INSERT INTO public.user_space_permissions(user_email,space_key,can_read,confluence_account_id,checked_at,expires_at,permission_source) "
+                "VALUES(%s,%s,%s,%s,now(),%s,%s) ON CONFLICT(user_email,space_key) DO UPDATE SET "
+                "can_read=EXCLUDED.can_read,confluence_account_id=EXCLUDED.confluence_account_id,checked_at=now(),"
+                "expires_at=EXCLUDED.expires_at,permission_source=EXCLUDED.permission_source",
+                (email, space_key, can_read, account_id, expires_at, source),
+            )
+
+    def start_sync_run(self, source_id, trigger_type: str):
+        """Create a running sync audit row."""
+        with cursor() as cur:
+            cur.execute("INSERT INTO public.sync_runs(source_id,trigger_type,status) VALUES(%s,%s,'running') RETURNING sync_run_id", (source_id, trigger_type))
+            return cur.fetchone()["sync_run_id"]
+
+    def finish_sync_run(self, run_id, status: str, pages_checked: int, pages_changed: int, pages_deleted: int, chunks_upserted: int) -> None:
+        """Finish a sync run with per-source counters."""
+        with cursor() as cur:
+            cur.execute(
+                "UPDATE public.sync_runs SET status=%s,pages_checked=%s,pages_changed=%s,pages_deleted=%s,chunks_upserted=%s,finished_at=now() WHERE sync_run_id=%s",
+                (status, pages_checked, pages_changed, pages_deleted, chunks_upserted, run_id),
+            )
+
+    def find_recent_running_run(self, within_minutes: int = 30):
+        """Return one running sync ID newer than the requested age."""
+        with cursor() as cur:
+            cur.execute("SELECT sync_run_id FROM public.sync_runs WHERE status='running' AND started_at>now()-(%s * interval '1 minute') LIMIT 1", (within_minutes,))
+            row = cur.fetchone()
+            return row["sync_run_id"] if row else None
+
+    def latest_sync_runs(self, limit: int = 20) -> list[dict[str, Any]]:
+        """Read recent sync audit rows for helper-script reporting."""
+        with cursor() as cur:
+            cur.execute("SELECT source_id,trigger_type,status,pages_checked,pages_changed,pages_deleted,chunks_upserted,started_at,finished_at FROM public.sync_runs ORDER BY started_at DESC LIMIT %s", (max(1, min(limit, 100)),))
+            return cur.fetchall()
+
+    def mark_stale_sync_runs(self) -> None:
+        """Mark sync rows older than thirty minutes failed."""
+        with cursor() as cur:
+            cur.execute("UPDATE public.sync_runs SET status='failed',finished_at=now() WHERE status='running' AND started_at<now()-interval '30 minutes'")
+
+    def insert_query_log(self, **values: Any) -> None:
+        """Attempt one audit insert; logging failures never change the answer."""
+        columns = ("slack_user_email", "question", "generated_answer", "chunks_retrieved", "source_count", "retrieval_score", "cited_document_ids", "latency_ms", "answer_generated", "access_granted")
+        try:
+            with cursor() as cur:
+                cur.execute(
+                    "INSERT INTO public.query_logs(" + ",".join(columns) + ") VALUES(" + ",".join(["%s"] * len(columns)) + ")",
+                    tuple(values.get(column) for column in columns),
+                )
+            self.last_query_log_written = True
+        except Exception:
+            self.last_query_log_written = False
+            logger.warning("Query audit logging failed", exc_info=True)
+
+    def search(self, query_text: str, top_k: int = 7, allowed_spaces: list[str] | None = None) -> list[dict[str, Any]]:
+        """Run hybrid RPC retrieval, using equivalent inline SQL only if RPC is absent."""
+        if top_k <= 0 or not allowed_spaces:
+            return []
+        vector = _vector_literal(generate_embeddings([query_text], "RETRIEVAL_QUERY")[0])
+        try:
+            with cursor() as cur:
+                cur.execute(
+                    "SELECT content,metadata,score FROM public.match_documents_hybrid(%s::vector,%s::text,%s::integer,%s::text[])",
+                    (vector, query_text, int(top_k), allowed_spaces),
+                )
+                rows = cur.fetchall()
+            self.last_search_path = "rpc"
+            logger.info("Hybrid RPC path used rows=%d", len(rows))
+        except StoreUnavailableError as exc:
+            missing_rpc = exc.pgcode == "42883" or ("match_documents_hybrid" in str(exc) and "does not exist" in str(exc))
+            if not missing_rpc:
+                raise
+            logger.warning("Hybrid RPC missing; using inline hybrid SQL")
+            self.last_search_path = "inline"
+            with cursor() as cur:
+                cur.execute(
+                    "SELECT c.content,c.metadata,(0.70*GREATEST(1-(c.embedding <=> %s::vector),0)+ "
+                    "0.30*LEAST(ts_rank_cd(c.search_tsv,plainto_tsquery('english',%s)),1)) AS score "
+                    "FROM public.document_chunks c JOIN public.documents d ON d.document_id=c.document_id "
+                    "WHERE c.space_key=ANY(%s::text[]) AND d.lifecycle_status='active' AND c.embedding IS NOT NULL "
+                    "ORDER BY score DESC LIMIT %s",
+                    (vector, query_text, allowed_spaces, int(top_k)),
+                )
+                rows = cur.fetchall()
+        results = []
+        for row in rows:
+            metadata = row["metadata"]
+            if not isinstance(metadata, dict):
+                metadata = json.loads(metadata)
+            results.append({"content": row["content"], "metadata": metadata, "score": float(row["score"])})
+        return results
+
+
+_default_store = None
+_store_lock = RLock()
+
+
+def get_vector_store():
+    """Return the configured persistent or explicitly enabled development store."""
+    global _default_store
+    with _store_lock:
+        if _default_store is None:
+            if os.getenv("DATABASE_URL"):
+                _default_store = PostgresVectorStore()
+            elif os.getenv("ALLOW_MEMORY_FALLBACK", "false").lower() == "true":
+                _default_store = InMemoryVectorStore()
+            else:
+                raise StoreUnavailableError("DATABASE_URL is not configured")
+        return _default_store
+
+
+========================================
+FILE: src\embedding.py
+========================================
+
+"""Text chunking and normalized 384-dimensional Gemini embeddings."""
+from __future__ import annotations
+
+import hashlib
+import logging
+import math
+import os
+import re
+import time
+import threading
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from typing import Iterable
+from zoneinfo import ZoneInfo
+
+logger = logging.getLogger(__name__)
+EMBEDDING_MODEL = "gemini-embedding-001"
+VECTOR_DIMENSIONS = int(os.getenv("EMBEDDING_DIM", "384"))
+EMBEDDING_BATCH_SIZE = max(1, min(100, int(os.getenv("EMBEDDING_BATCH_SIZE", "50"))))
+CHUNK_SIZE = 512
+CHUNK_OVERLAP = int(os.getenv("CHUNK_OVERLAP", "64"))
+_EMBEDDING_LOCK = threading.Lock()
+_LAST_EMBEDDING_AT = 0.0
+_EMBEDDING_NOT_BEFORE = 0.0
+_RECOVERY_STARTED_AT: float | None = None
+_RECOVERY_EXHAUSTED = False
+_RECOVERY_EXHAUSTION_LOGGED = False
+_RECOVERY_429_COUNT = 0
+_DAILY_QUOTA_EXHAUSTED = False
+_MANUAL_RECOVERY_SCOPES = 0
+_STANDALONE_RECOVERY_CALLS = 0
+EMBEDDING_CALL_COUNT = 0
+
+
+def begin_embedding_recovery_window() -> None:
+    """Start one shared recovery budget for a sync operation."""
+    global _MANUAL_RECOVERY_SCOPES, _RECOVERY_STARTED_AT, _RECOVERY_EXHAUSTED, _RECOVERY_EXHAUSTION_LOGGED, _RECOVERY_429_COUNT, _DAILY_QUOTA_EXHAUSTED
+    with _EMBEDDING_LOCK:
+        if _MANUAL_RECOVERY_SCOPES == 0 and _STANDALONE_RECOVERY_CALLS == 0:
+            _RECOVERY_STARTED_AT = None
+            _RECOVERY_EXHAUSTED = False
+            _RECOVERY_EXHAUSTION_LOGGED = False
+            _RECOVERY_429_COUNT = 0
+            _DAILY_QUOTA_EXHAUSTED = False
+        _MANUAL_RECOVERY_SCOPES += 1
+
+
+def end_embedding_recovery_window() -> None:
+    """End a sync recovery budget while retaining any still-active cooldown."""
+    global _MANUAL_RECOVERY_SCOPES, _RECOVERY_STARTED_AT, _RECOVERY_EXHAUSTED, _RECOVERY_EXHAUSTION_LOGGED, _RECOVERY_429_COUNT, _DAILY_QUOTA_EXHAUSTED
+    with _EMBEDDING_LOCK:
+        _MANUAL_RECOVERY_SCOPES = max(0, _MANUAL_RECOVERY_SCOPES - 1)
+        if _MANUAL_RECOVERY_SCOPES == 0 and _STANDALONE_RECOVERY_CALLS == 0:
+            _RECOVERY_STARTED_AT = None
+            _RECOVERY_EXHAUSTED = False
+            _RECOVERY_EXHAUSTION_LOGGED = False
+            _RECOVERY_429_COUNT = 0
+            _DAILY_QUOTA_EXHAUSTED = False
+
+
+def _is_daily_quota_exhausted(exc: Exception) -> bool:
+    """Recognize explicit daily quota messages without logging provider details."""
+    message = " ".join((str(exc), str(getattr(exc, "message", "")), str(getattr(exc, "status", "")))).lower()
+    compact = re.sub(r"[^a-z0-9]", "", message)
+    return any(marker in compact for marker in ("dailyquota", "dailylimit", "perday", "requestsperday", "tokensperday"))
+
+
+def is_daily_quota_exhausted() -> bool:
+    """Return whether the active process sync has hit Gemini's daily quota."""
+    with _EMBEDDING_LOCK:
+        return _DAILY_QUOTA_EXHAUSTED
+
+
+def next_daily_quota_reset() -> datetime:
+    """Return the next Pacific midnight as an aware timestamp (DST-safe)."""
+    now = datetime.now(ZoneInfo("America/Los_Angeles"))
+    next_day = now.date().fromordinal(now.date().toordinal() + 1)
+    return datetime.combine(next_day, datetime.min.time(), tzinfo=ZoneInfo("America/Los_Angeles")).astimezone(timezone.utc)
+
+
+def _embed_content_with_throttle(client, batch: list[str], task_type: str, types):
+    """Serialize requests, share 429 cooldowns, and enforce the request interval."""
+    global _LAST_EMBEDDING_AT, _EMBEDDING_NOT_BEFORE, _RECOVERY_STARTED_AT
+    global _RECOVERY_EXHAUSTED, _RECOVERY_EXHAUSTION_LOGGED, _RECOVERY_429_COUNT, _DAILY_QUOTA_EXHAUSTED
+    interval = max(0.0, float(os.getenv("EMBEDDING_MIN_INTERVAL_SECONDS", "1.0")))
+    with _EMBEDDING_LOCK:
+        if _DAILY_QUOTA_EXHAUSTED:
+            raise EmbeddingUnavailableError("Daily Gemini quota exhausted", daily_quota_exhausted=True)
+        if _RECOVERY_EXHAUSTED:
+            error = EmbeddingUnavailableError("Embedding recovery budget exhausted")
+            error.recovery_budget_exhausted = True
+            raise error
+        now = time.monotonic()
+        cooldown_wait = max(0.0, _EMBEDDING_NOT_BEFORE - now)
+        wait_seconds = max(interval - (now - _LAST_EMBEDDING_AT), cooldown_wait, 0.0)
+        if wait_seconds:
+            if cooldown_wait:
+                logger.info("Embedding requests paused")
+                recovery_seconds = max(0.0, float(os.getenv("EMBEDDING_MAX_RECOVERY_SECONDS", "300")))
+                over_budget = wait_seconds > recovery_seconds or (
+                    _RECOVERY_STARTED_AT is not None and now + wait_seconds > _RECOVERY_STARTED_AT + recovery_seconds
+                )
+                if over_budget:
+                    _RECOVERY_EXHAUSTED = True
+                    if not _RECOVERY_EXHAUSTION_LOGGED:
+                        logger.error("Embedding recovery budget exhausted")
+                        logger.warning("Deferring remaining embedding work")
+                        _RECOVERY_EXHAUSTION_LOGGED = True
+                    error = EmbeddingUnavailableError("Embedding recovery budget exhausted")
+                    error.recovery_budget_exhausted = True
+                    raise error
+            else:
+                logger.info("embedding_wait_seconds=%.3f", wait_seconds)
+            time.sleep(wait_seconds)
+            if cooldown_wait:
+                logger.info("Retrying pending embedding")
+        _LAST_EMBEDDING_AT = time.monotonic()
+        try:
+            return client.models.embed_content(
+                model=EMBEDDING_MODEL, contents=batch,
+                config=types.EmbedContentConfig(output_dimensionality=VECTOR_DIMENSIONS, task_type=task_type),
+            )
+        except Exception as exc:
+            status = _exception_status(exc)
+            if status == 429:
+                now = time.monotonic()
+                _RECOVERY_429_COUNT += 1
+                retry_after = _retry_after_seconds(exc) or 0.0
+                cooldown = max(0.0, float(os.getenv("EMBEDDING_429_COOLDOWN_SECONDS", "10")), retry_after)
+                if _is_daily_quota_exhausted(exc):
+                    _RECOVERY_EXHAUSTED = True
+                    _DAILY_QUOTA_EXHAUSTED = True
+                    if not _RECOVERY_EXHAUSTION_LOGGED:
+                        logger.error("Daily Gemini quota exhausted")
+                        logger.warning("Deferring remaining embedding work")
+                        _RECOVERY_EXHAUSTION_LOGGED = True
+                    try:
+                        exc.daily_quota_exhausted = True
+                        exc.cooldown_seconds = 0.0
+                    except Exception:
+                        pass
+                    raise
+                if _RECOVERY_STARTED_AT is None:
+                    _RECOVERY_STARTED_AT = now
+                recovery_seconds = max(0.0, float(os.getenv("EMBEDDING_MAX_RECOVERY_SECONDS", "300")))
+                _EMBEDDING_NOT_BEFORE = max(_EMBEDDING_NOT_BEFORE, now + cooldown)
+                exhausted = now >= _RECOVERY_STARTED_AT + recovery_seconds or _EMBEDDING_NOT_BEFORE > _RECOVERY_STARTED_AT + recovery_seconds
+                if exhausted:
+                    _RECOVERY_EXHAUSTED = True
+                    if not _RECOVERY_EXHAUSTION_LOGGED:
+                        logger.error("Embedding recovery budget exhausted")
+                        logger.warning("Deferring remaining embedding work")
+                        _RECOVERY_EXHAUSTION_LOGGED = True
+                try:
+                    exc.cooldown_seconds = cooldown
+                    exc.recovery_429_count = _RECOVERY_429_COUNT
+                    exc.recovery_budget_exhausted = exhausted
+                except Exception:
+                    pass
+            raise
+
+
+def _exception_status(exc: Exception) -> int | None:
+    """Extract an HTTP status from Gemini SDK errors without relying on one SDK version."""
+    for value in (getattr(exc, "code", None), getattr(exc, "status_code", None)):
+        try:
+            if value is not None:
+                return int(value)
+        except (TypeError, ValueError):
+            continue
+    response = getattr(exc, "response", None)
+    value = getattr(response, "status_code", None) or getattr(response, "status", None)
+    try:
+        return int(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _retry_after_seconds(exc: Exception) -> float | None:
+    """Read Retry-After seconds or HTTP date from common SDK error response shapes."""
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None) or getattr(exc, "headers", None)
+    if not headers:
+        return None
+    value = headers.get("Retry-After") or headers.get("retry-after")
+    if not value:
+        return None
+    try:
+        return max(0.0, float(value))
+    except (TypeError, ValueError):
+        try:
+            when = parsedate_to_datetime(str(value))
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)
+            return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+
+class EmbeddingUnavailableError(RuntimeError):
+    """Gemini embedding service could not produce a valid vector batch."""
+
+    def __init__(self, message: str, *, daily_quota_exhausted: bool = False):
+        super().__init__(message)
+        self.daily_quota_exhausted = daily_quota_exhausted
+
+
+def reset_embedding_call_count() -> None:
+    """Reset the process-local call counter for one diagnostic run."""
+    global EMBEDDING_CALL_COUNT
+    EMBEDDING_CALL_COUNT = 0
+
+
+def _normalize(vector: Iterable[float]) -> list[float]:
+    """Normalize a vector to unit L2 magnitude and validate its dimension."""
+    values = [float(value) for value in vector]
+    if len(values) != VECTOR_DIMENSIONS:
+        raise ValueError(f"Expected {VECTOR_DIMENSIONS} embedding values, received {len(values)}")
+    norm = math.sqrt(sum(value * value for value in values))
+    if not norm:
+        raise ValueError("Embedding returned a zero vector")
+    return [value / norm for value in values]
+
+
+def chunk_text(text: str, chunk_size: int = CHUNK_SIZE, overlap: int = CHUNK_OVERLAP) -> list[str]:
+    """Split text on sentence boundaries with one shared overlap default."""
+    if chunk_size <= 0 or overlap < 0 or overlap >= chunk_size:
+        raise ValueError("chunk_size must be positive and overlap smaller than chunk_size")
+    sentences = [part for part in re.split(r"(?<=[.!?])\s+", " ".join((text or "").split())) if part]
+    chunks: list[str] = []
+    current: list[str] = []
+    count = 0
+    for sentence in sentences:
+        sentence_count = len(re.findall(r"\w+|[^\w\s]", sentence))
+        if current and count + sentence_count > chunk_size:
+            chunks.append(" ".join(current))
+            tail: list[str] = []
+            tail_count = 0
+            for previous in reversed(current):
+                previous_count = len(re.findall(r"\w+|[^\w\s]", previous))
+                if tail_count + previous_count > overlap:
+                    break
+                tail.insert(0, previous)
+                tail_count += previous_count
+            current, count = tail, tail_count
+        current.append(sentence)
+        count += sentence_count
+    if current:
+        chunks.append(" ".join(current))
+    return chunks
+
+
+def generate_sparse_embeddings(texts: list[str]) -> list[dict[str, float]]:
+    """Create normalized term-frequency maps for optional sparse retrieval."""
+    output = []
+    for text in texts:
+        counts: dict[str, float] = {}
+        for term in re.findall(r"[\w'-]+", text.lower()):
+            counts[term] = counts.get(term, 0.0) + 1.0
+        norm = math.sqrt(sum(value * value for value in counts.values())) or 1.0
+        output.append({term: value / norm for term, value in counts.items()})
+    return output
+
+
+def _local_embedding(text: str) -> list[float]:
+    """Build a deterministic local feature-hash embedding."""
+    vector = [0.0] * VECTOR_DIMENSIONS
+    terms = re.findall(r"[\w'-]+", text.lower())
+    features = terms + [f"{left}_{right}" for left, right in zip(terms, terms[1:])]
+    for feature in features:
+        digest = hashlib.blake2b(feature.encode("utf-8"), digest_size=8).digest()
+        index = int.from_bytes(digest[:4], "little") % VECTOR_DIMENSIONS
+        vector[index] += 1.0 if digest[4] & 1 else -1.0
+    if not any(vector):
+        vector[0] = 1.0
+    return _normalize(vector)
+
+
+def _gemini_vectors(texts: list[str], task_type: str) -> list[list[float]]:
+    """Call Gemini with a shared 429 cooldown and bounded recovery window."""
+    from google import genai
+    from google.genai import types
+
+    api_key = os.getenv("SLACK_API_KEY") or os.getenv("GEMINI_API_KEY")
+    client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=15000, retry_options=types.HttpRetryOptions(attempts=1)))
+    results: list[list[float]] = []
+    for start in range(0, len(texts), EMBEDDING_BATCH_SIZE):
+        batch = texts[start:start + EMBEDDING_BATCH_SIZE]
+        while True:
+            try:
+                response = _embed_content_with_throttle(client, batch, task_type, types)
+                if not response.embeddings or len(response.embeddings) != len(batch):
+                    raise RuntimeError("Gemini returned an incomplete embedding batch")
+                results.extend(_normalize(item.values) for item in response.embeddings)
+                break
+            except Exception as exc:
+                status = _exception_status(exc)
+                if status != 429:
+                    raise
+                if getattr(exc, "daily_quota_exhausted", False) or _is_daily_quota_exhausted(exc):
+                    logger.error("Daily Gemini quota exhausted")
+                    logger.warning("Deferring remaining embedding work")
+                    raise
+                cooldown = float(getattr(exc, "cooldown_seconds", os.getenv("EMBEDDING_429_COOLDOWN_SECONDS", "10")))
+                if getattr(exc, "recovery_429_count", 1) == 1:
+                    logger.warning("Gemini rate limited. Global cooldown: %.0f seconds", cooldown)
+                else:
+                    logger.warning("Gemini still rate limited. Starting another cooldown: %.0f seconds", cooldown)
+                if getattr(exc, "recovery_budget_exhausted", False):
+                    raise
+                # The next pass waits on the shared cooldown in the request gate.
+    if len(results) != len(texts):
+        raise RuntimeError("Embedding result count mismatch")
+    return results
+
+
+def generate_embeddings(texts: list[str], task_type: str = "RETRIEVAL_DOCUMENT") -> list[list[float]]:
+    """Generate task-aware normalized vectors; local hashing is explicit opt-in."""
+    if not texts:
+        return []
+    global EMBEDDING_CALL_COUNT, _RECOVERY_STARTED_AT, _RECOVERY_EXHAUSTED
+    global _RECOVERY_EXHAUSTION_LOGGED, _RECOVERY_429_COUNT, _STANDALONE_RECOVERY_CALLS, _DAILY_QUOTA_EXHAUSTED
+    standalone_scope = False
+    with _EMBEDDING_LOCK:
+        if _MANUAL_RECOVERY_SCOPES == 0:
+            if _STANDALONE_RECOVERY_CALLS == 0:
+                _RECOVERY_STARTED_AT = None
+                _RECOVERY_EXHAUSTED = False
+                _RECOVERY_EXHAUSTION_LOGGED = False
+                _RECOVERY_429_COUNT = 0
+            _STANDALONE_RECOVERY_CALLS += 1
+            standalone_scope = True
+        EMBEDDING_CALL_COUNT += 1
+    has_key = bool(os.getenv("SLACK_API_KEY") or os.getenv("GEMINI_API_KEY"))
+    try:
+        if not has_key:
+            raise RuntimeError("Gemini credentials missing")
+        return _gemini_vectors(texts, task_type)
+    except Exception as exc:
+        if getattr(exc, "daily_quota_exhausted", False) or _DAILY_QUOTA_EXHAUSTED:
+            raise EmbeddingUnavailableError("Daily Gemini quota exhausted", daily_quota_exhausted=True) from exc
+        if os.getenv("ALLOW_LOCAL_EMBEDDINGS", "false").lower() != "true":
+            logger.warning("Embedding unavailable; local fallback disabled")
+            raise EmbeddingUnavailableError("Embedding service unavailable") from exc
+        logger.warning("Using configured local embeddings after Gemini failure")
+        return [_local_embedding(text) for text in texts]
+    finally:
+        if standalone_scope:
+            with _EMBEDDING_LOCK:
+                _STANDALONE_RECOVERY_CALLS = max(0, _STANDALONE_RECOVERY_CALLS - 1)
+                if _STANDALONE_RECOVERY_CALLS == 0 and _MANUAL_RECOVERY_SCOPES == 0:
+                    _RECOVERY_STARTED_AT = None
+                    _RECOVERY_EXHAUSTED = False
+                    _RECOVERY_EXHAUSTION_LOGGED = False
+                    _RECOVERY_429_COUNT = 0
+                    _DAILY_QUOTA_EXHAUSTED = False
+
+
+========================================
+FILE: src\main.py
+========================================
+
+"""FastAPI host with resilient database health and non-blocking sync startup."""
+from __future__ import annotations
+
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv()
+except ImportError:
+    pass
+
+import asyncio
+import hmac
+import json
+import logging
+import os
+import time
+from concurrent.futures import Future
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from threading import Lock
+
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+
+from src.confluence_client import ConfluenceClient
+from src.db import StoreUnavailableError, verify_schema
+from src.embedding import EmbeddingUnavailableError, generate_embeddings, is_daily_quota_exhausted, next_daily_quota_reset
+from src.slack_app import maybe_schedule_lazy_sync, schedule_startup_sync, slack_handler
+from src.vector_store import get_vector_store
+
+logger = logging.getLogger(__name__)
+_health_lock = Lock()
+_last_health_check = 0.0
+_health_ok = False
+_background_tasks: set[asyncio.Task] = set()
+_lazy_sync_lock = Lock()
+_last_lazy_sync_check = 0.0
+
+
+def _retain_task(task: asyncio.Task) -> None:
+    """Keep an asyncio background task alive until it completes."""
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+
+
+def _check_db_health(app: FastAPI, force: bool = False) -> bool:
+    """Recheck schema at most every thirty seconds and schedule recovery sync."""
+    global _last_health_check, _health_ok
+    now = time.monotonic()
+    with _health_lock:
+        if not force and now - _last_health_check < 30:
+            return _health_ok
+        was_ok = _health_ok
+        _last_health_check = now
+        try:
+            verify_schema()
+            _health_ok = True
+        except StoreUnavailableError:
+            _health_ok = False
+            logger.warning("Database health check failed")
+        app.state.db_ok = _health_ok
+        if _health_ok and not was_ok:
+            app.state.ingestion_future = schedule_startup_sync()
+        return _health_ok
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Verify database state and schedule background startup sync."""
+    app.state.db_ok = _check_db_health(app, force=True)
+    if app.state.db_ok:
+        app.state.ingestion_future = schedule_startup_sync()
+    else:
+        app.state.ingestion_future = None
+    yield
+
+
+app = FastAPI(title="Slack RAG Bot (Brok)", version="1.1.0", lifespan=lifespan)
+
+
+@app.get("/")
+def health_check() -> dict[str, str]:
+    """Return basic process health."""
+    return {"status": "online", "system": "Brok RAG Backend"}
+
+
+@app.get("/health")
+def health() -> dict[str, object]:
+    """Return fast public health and a boolean database status."""
+    return {"status": "healthy", "db_ok": _check_db_health(app)}
+
+
+@app.post("/slack/events")
+async def slack_events(request: Request):
+    """Handle Slack events without waiting for a scheduled sync."""
+    retry_number = request.headers.get("X-Slack-Retry-Num")
+    if retry_number is not None:
+        logger.info("Skipped Slack retry retry_num=%s", retry_number)
+        return {"ok": True}
+    if app.state.db_ok:
+        global _last_lazy_sync_check
+        now = time.monotonic()
+        with _lazy_sync_lock:
+            should_check = now - _last_lazy_sync_check >= 60
+            if should_check:
+                _last_lazy_sync_check = now
+        if should_check:
+            _retain_task(asyncio.create_task(asyncio.to_thread(maybe_schedule_lazy_sync)))
+    if slack_handler is None:
+        return {"ok": False, "error": "Slack adapter unavailable"}
+    return await slack_handler.handle(request)
+
+
+@app.post("/internal/embedding-worker/tick")
+def embedding_worker_tick(request: Request):
+    """Process one durable embedding job during the authenticated HTTP request."""
+    expected = os.getenv("EMBEDDING_WORKER_SECRET", "")
+    supplied = request.headers.get("X-Embedding-Worker-Secret", "")
+    if not expected or not hmac.compare_digest(supplied, expected):
+        return JSONResponse(status_code=401, content={"status": "unauthorized"})
+    try:
+        store = get_vector_store()
+        job = store.claim_embedding_job(lease_seconds=240)
+    except Exception:
+        logger.warning("Embedding worker could not claim a job", exc_info=True)
+        return JSONResponse(status_code=503, content={"status": "unavailable"})
+    if not job:
+        return {"status": "idle"}
+    try:
+        payload = job["payload"] if isinstance(job["payload"], dict) else json.loads(job["payload"])
+        chunks = payload["chunks"]
+        restriction_state = ConfluenceClient().get_page_restrictions(str(chunks[0]["metadata"].get("page_id", ""))) if chunks else None
+        for chunk in chunks:
+            metadata = chunk["metadata"]
+            metadata["restriction_state"] = "restricted" if restriction_state is True else "unrestricted" if restriction_state is False else "unknown"
+            metadata["has_restrictions"] = restriction_state if restriction_state is not None else True
+        vectors = generate_embeddings([chunk["content"] for chunk in chunks], "RETRIEVAL_DOCUMENT")
+        count = store.finish_embedding_job(job, vectors)
+        return {"status": "indexed", "chunks": count}
+    except EmbeddingUnavailableError as exc:
+        daily = getattr(exc, "daily_quota_exhausted", False) or is_daily_quota_exhausted()
+        retry_at = next_daily_quota_reset() if daily else datetime.now(timezone.utc) + timedelta(seconds=60)
+        store.defer_embedding_job(job["job_id"], "daily quota exhausted" if daily else "temporary embedding unavailability", retry_at)
+        if daily:
+            store.set_embedding_cooldown(retry_at)
+        else:
+            store.release_embedding_worker("deferred")
+        return {"status": "deferred", "retry_at": retry_at.isoformat(), "reason": "daily_quota" if daily else "embedding_unavailable"}
+    except Exception:
+        logger.warning("Embedding worker job failed", exc_info=True)
+        store.defer_embedding_job(job["job_id"], "worker processing failed", datetime.now(timezone.utc) + timedelta(minutes=5), status="failed")
+        store.release_embedding_worker("failed")
+        return JSONResponse(status_code=500, content={"status": "failed"})
+
+
+========================================
+FILE: scripts\ask.py
+========================================
+
+"""Ask the production RAG path as a Slack user ID."""
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv()
+except ImportError:
+    pass
+
+from src.embedding import EmbeddingUnavailableError
+from src.permissions import get_permission_service
+from src.rag import answer_question
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--user-id", required=True, help="Slack user ID; profile email is resolved through Slack")
+    parser.add_argument("question", nargs="+", help="Question text")
+    args = parser.parse_args()
+    token = os.getenv("SLACK_BOT_TOKEN", "").strip()
+    if not token:
+        print("Slack API error: SLACK_BOT_TOKEN is not configured", file=sys.stderr)
+        return 2
+    try:
+        from slack_sdk import WebClient
+
+        response = WebClient(token=token).users_info(user=args.user_id)
+        email = (response.get("user", {}).get("profile", {}).get("email") or "").strip().lower()
+        if not email:
+            print("Slack profile has no verified email; access remains denied", file=sys.stderr)
+            return 2
+        context = get_permission_service().resolve_request_context(email)
+        if not context.allowed_spaces:
+            print("No relevant documents found (no authorized Confluence spaces).")
+            return 0
+        result = answer_question(" ".join(args.question), email)
+    except EmbeddingUnavailableError as exc:
+        print(f"Embedding error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:
+        print(f"RAG/API/database error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+    print(result.get("answer", ""))
+    sources = result.get("sources") or []
+    if not sources:
+        print("No relevant documents found.")
+    for source in sources:
+        print(f"Source: {source.get('title', 'Untitled')} | {source.get('space_key', source.get('space', ''))} | {source.get('url', '')}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+
+========================================
+FILE: supabase\setup_embedding_scheduler.sql
+========================================
+
+-- BROK persistent embedding queue and conditional hourly Render wake-up.
+-- Run manually in Supabase SQL Editor. This script creates only the new
+-- scheduler/queue objects; it does not alter the existing RAG tables.
+-- Prerequisite: existing public.knowledge_sources(source_id) schema.
+
+-- SECTION 1: extensions and durable queue state
+CREATE EXTENSION IF NOT EXISTS pg_cron WITH SCHEMA pg_catalog;
+CREATE EXTENSION IF NOT EXISTS pg_net WITH SCHEMA extensions;
+CREATE EXTENSION IF NOT EXISTS supabase_vault WITH SCHEMA vault;
+
+CREATE TABLE IF NOT EXISTS public.embedding_jobs (
+    job_id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    source_id uuid NOT NULL REFERENCES public.knowledge_sources(source_id) ON DELETE CASCADE,
+    external_doc_id text NOT NULL,
+    payload jsonb NOT NULL,
+    status text NOT NULL DEFAULT 'pending_embedding'
+        CHECK (status IN ('pending_embedding','embedding','indexed','partial','failed')),
+    attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    next_attempt_at timestamptz NOT NULL DEFAULT now(),
+    lease_until timestamptz,
+    last_error text,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (source_id, external_doc_id)
+);
+CREATE INDEX IF NOT EXISTS embedding_jobs_eligible_idx
+    ON public.embedding_jobs(status, next_attempt_at, created_at);
+CREATE INDEX IF NOT EXISTS embedding_jobs_lease_idx
+    ON public.embedding_jobs(lease_until) WHERE status='embedding';
+
+CREATE TABLE IF NOT EXISTS public.embedding_worker_state (
+    singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+    global_next_eligible_at timestamptz NOT NULL DEFAULT '-infinity',
+    lease_until timestamptz,
+    last_wake_requested_at timestamptz,
+    last_worker_started_at timestamptz,
+    last_worker_status text NOT NULL DEFAULT 'idle',
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+INSERT INTO public.embedding_worker_state(singleton) VALUES (true)
+ON CONFLICT (singleton) DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS public.embedding_worker_requests (
+    request_id bigint PRIMARY KEY,
+    requested_at timestamptz NOT NULL DEFAULT now(),
+    http_status integer,
+    response_body text,
+    error_message text,
+    completed_at timestamptz
+);
+CREATE INDEX IF NOT EXISTS embedding_worker_requests_recent_idx
+    ON public.embedding_worker_requests(requested_at DESC);
+
+ALTER TABLE public.embedding_jobs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.embedding_worker_state ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.embedding_worker_requests ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.embedding_jobs, public.embedding_worker_state, public.embedding_worker_requests FROM PUBLIC, anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.embedding_jobs, public.embedding_worker_state, public.embedding_worker_requests TO service_role;
+
+-- SECTION 2: store placeholders in Vault (replace before executing).
+-- Use a Render HTTPS base URL (no trailing slash) and a random, dedicated
+-- EMBEDDING_WORKER_SECRET value. Never use a Slack signing or Supabase key.
+-- These are intentionally non-secret placeholders; replace both string values.
+DO $$
+BEGIN
+    IF '<RENDER_HTTPS_BASE_URL>' LIKE '<%' OR '<EMBEDDING_WORKER_SECRET>' LIKE '<%' THEN
+        RAISE EXCEPTION 'Replace both Vault placeholders before running this section';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM vault.secrets WHERE name='brok_embedding_render_url') THEN
+        PERFORM vault.create_secret('<RENDER_HTTPS_BASE_URL>', 'brok_embedding_render_url', 'Brok Render service base URL');
+    ELSE
+        PERFORM vault.update_secret((SELECT id FROM vault.secrets WHERE name='brok_embedding_render_url' LIMIT 1), '<RENDER_HTTPS_BASE_URL>', 'brok_embedding_render_url', 'Brok Render service base URL');
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM vault.secrets WHERE name='brok_embedding_worker_secret') THEN
+        PERFORM vault.create_secret('<EMBEDDING_WORKER_SECRET>', 'brok_embedding_worker_secret', 'Brok internal embedding worker secret');
+    ELSE
+        PERFORM vault.update_secret((SELECT id FROM vault.secrets WHERE name='brok_embedding_worker_secret' LIMIT 1), '<EMBEDDING_WORKER_SECRET>', 'brok_embedding_worker_secret', 'Brok internal embedding worker secret');
+    END IF;
+END $$;
+
+-- SECTION 3: scheduler function. It sends HTTP only when every eligibility
+-- condition is true. The database job runs hourly; HTTP is never a keep-alive.
+CREATE OR REPLACE FUNCTION public.brok_wake_embedding_worker()
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, vault, net
+AS $$
+DECLARE
+    v_url text;
+    v_secret text;
+    v_request_id bigint;
+BEGIN
+    -- Refresh completed pg_net responses for audit visibility.
+    UPDATE public.embedding_worker_requests q
+       SET http_status=r.status_code,
+           response_body=left(r.content, 4000),
+           error_message=r.error_msg,
+           completed_at=COALESCE(r.created, now())
+      FROM net._http_response r
+     WHERE r.id=q.request_id AND q.completed_at IS NULL;
+
+    -- Serialize cron invocations and reserve one wake attempt before HTTP.
+    PERFORM 1 FROM public.embedding_worker_state WHERE singleton=true FOR UPDATE;
+    IF NOT FOUND THEN RETURN; END IF;
+    IF EXISTS (
+        SELECT 1 FROM public.embedding_worker_state
+         WHERE singleton=true
+           AND (global_next_eligible_at > now()
+             OR (lease_until IS NOT NULL AND lease_until > now())
+             OR (last_wake_requested_at IS NOT NULL AND last_wake_requested_at > now()-interval '15 minutes'))
+    ) THEN RETURN; END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM public.embedding_jobs
+         WHERE status IN ('pending_embedding','partial','failed','embedding')
+           AND next_attempt_at <= now()
+           AND (lease_until IS NULL OR lease_until <= now())
+    ) THEN RETURN; END IF;
+
+    SELECT decrypted_secret INTO v_url FROM vault.decrypted_secrets WHERE name='brok_embedding_render_url';
+    SELECT decrypted_secret INTO v_secret FROM vault.decrypted_secrets WHERE name='brok_embedding_worker_secret';
+    IF COALESCE(v_url,'')='' OR COALESCE(v_secret,'')='' THEN
+        RAISE WARNING 'Brok worker Vault secrets are unavailable; no HTTP request sent';
+        RETURN;
+    END IF;
+    v_request_id := net.http_post(
+        url := rtrim(v_url, '/') || '/internal/embedding-worker/tick',
+        body := '{}'::jsonb,
+        headers := jsonb_build_object('Content-Type','application/json','X-Embedding-Worker-Secret',v_secret),
+        timeout_milliseconds := 10000
+    );
+    INSERT INTO public.embedding_worker_requests(request_id) VALUES (v_request_id);
+    UPDATE public.embedding_worker_state
+       SET last_wake_requested_at=now(), updated_at=now()
+     WHERE singleton=true;
+END;
+$$;
+REVOKE ALL ON FUNCTION public.brok_wake_embedding_worker() FROM PUBLIC, anon, authenticated;
+
+-- Replace any prior job with this exact name, then install one hourly job.
+DO $$
+DECLARE v_job_id bigint;
+BEGIN
+    FOR v_job_id IN SELECT jobid FROM cron.job WHERE jobname='brok-embedding-hourly' LOOP
+        PERFORM cron.unschedule(v_job_id);
+    END LOOP;
+    PERFORM cron.schedule('brok-embedding-hourly', '0 * * * *', 'SELECT public.brok_wake_embedding_worker()');
+END $$;
+
+-- SECTION 4: verification queries (run after setup and after worker activity).
+-- Queue counts and eligible jobs:
+SELECT status, count(*) AS jobs, min(next_attempt_at) AS next_eligible
+FROM public.embedding_jobs GROUP BY status ORDER BY status;
+SELECT job_id, source_id, external_doc_id, status, attempts, next_attempt_at, lease_until, last_error
+FROM public.embedding_jobs ORDER BY created_at LIMIT 50;
+-- Scheduler installation and latest cron executions:
+SELECT jobid, jobname, schedule, command, active FROM cron.job WHERE jobname='brok-embedding-hourly';
+SELECT jobid, status, return_message, start_time, end_time
+FROM cron.job_run_details
+WHERE jobid=(SELECT jobid FROM cron.job WHERE jobname='brok-embedding-hourly' LIMIT 1)
+ORDER BY start_time DESC LIMIT 20;
+-- Durable worker / quota / lease state:
+SELECT * FROM public.embedding_worker_state WHERE singleton=true;
+-- Wake attempts and asynchronous pg_net outcomes:
+SELECT q.request_id, q.requested_at, q.http_status, q.completed_at, q.error_message,
+       left(q.response_body, 500) AS response_body
+FROM public.embedding_worker_requests q ORDER BY requested_at DESC LIMIT 50;
+SELECT id, status_code, error_msg, created
+FROM net._http_response ORDER BY created DESC LIMIT 50;
+
+-- SECTION 5: rollback / unschedule (run only when intentionally disabling).
+-- This stops future scheduler calls but preserves pending queue data:
+-- SELECT cron.unschedule(jobid) FROM cron.job WHERE jobname='brok-embedding-hourly';
+-- To remove scheduler objects after disabling (queue rows are deleted only if
+-- you explicitly run the optional final line):
+-- DROP FUNCTION IF EXISTS public.brok_wake_embedding_worker();
+-- DROP TABLE IF EXISTS public.embedding_worker_requests;
+-- DROP TABLE IF EXISTS public.embedding_worker_state;
+-- DROP TABLE IF EXISTS public.embedding_jobs; -- OPTIONAL: permanently deletes deferred work

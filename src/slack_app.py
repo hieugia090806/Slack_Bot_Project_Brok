@@ -1,205 +1,335 @@
-﻿import logging
+"""Slack event handlers, identity verification, and guarded sync commands."""
+from __future__ import annotations
+
+import logging
 import os
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from threading import Lock
+from typing import Any
 
 try:
-    from dotenv import load_dotenv
-    load_dotenv()
+    from slack_bolt import App
+    from slack_bolt.adapter.fastapi import SlackRequestHandler
 except ImportError:
-    pass
+    App = None
+    SlackRequestHandler = None
 
-from slack_bolt import App
-from slack_bolt.adapter.fastapi import SlackRequestHandler
-
+from src.confluence_client import ConfluenceClient
 from src.formatter import build_slack_blocks
+from src.ingestion import SyncResult, sync_all, sync_page, sync_space
+from src.permissions import get_permission_service
 from src.rag import answer_question
-from src.ingestion import ingest_local_docs
+from src.space_config import get_target_spaces
 from src.vector_store import get_vector_store
 
 logger = logging.getLogger(__name__)
-answer_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="brok-answer")
-SYNC_INTERVAL = timedelta(hours=3)
+answer_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="brok-worker")
 _sync_lock = Lock()
-_ingestion_lock = Lock()
-_last_sync_at: datetime | None = None
+_dedupe_lock = Lock()
+_identity_lock = Lock()
+_cooldown_lock = Lock()
 _sync_in_progress = False
+_seen_events: dict[str, float] = {}
+_identity_cache: dict[str, tuple[float, str]] = {}
+_manual_by_user: dict[str, float] = {}
+_manual_global_at = 0.0
+IDENTITY_TTL_SECONDS = 300
+DEDUPE_TTL_SECONDS = 600
+DEDUPE_MAX_EVENTS = 10_000
 
 
-def run_ingestion_sync(trigger: str = "manual") -> int:
-    """Run ingestion and record completion time for lazy-sync gating."""
-    global _last_sync_at, _sync_in_progress
-    with _sync_lock:
-        if _sync_in_progress:
-            logger.info("Skipped duplicate %s sync request; a sync is already running", trigger)
-            return 0
-        _sync_in_progress = True
-    try:
-        with _ingestion_lock:
-            count = ingest_local_docs(trigger=trigger)
-        with _sync_lock:
-            _last_sync_at = datetime.now(timezone.utc)
-        return count
-    finally:
-        with _sync_lock:
-            _sync_in_progress = False
-
-
-def schedule_startup_sync():
-    """Schedule the startup refresh on the shared ingestion worker pool."""
-    global _sync_in_progress
-
-    def startup_sync() -> int:
-        try:
-            count = get_vector_store().document_count
-            if count == 0:
-                logger.warning("Vector store is empty; starting self-healing Confluence ingestion")
-            else:
-                logger.info("Vector store contains %d chunks; refreshing from Confluence", count)
-        except Exception:
-            logger.exception("Could not inspect vector store count before startup sync")
-        # Always refresh at startup, which also repairs an empty store and prunes stale pages.
-        return _run_claimed_sync(trigger="startup")
-
-    with _sync_lock:
-        if _sync_in_progress:
-            logger.info("Skipped duplicate startup sync request; a sync is already running")
-            return None
-        _sync_in_progress = True
-    try:
-        return answer_pool.submit(startup_sync)
-    except RuntimeError:
-        with _sync_lock:
-            _sync_in_progress = False
-        logger.exception("Could not schedule startup Confluence sync")
+def parse_sync_command(text: str) -> tuple[str, str | None] | None:
+    """Parse only messages whose first token is a supported sync command."""
+    normalized = re.sub(r"^<@[A-Z0-9]+>\s*", "", (text or "").strip(), flags=re.IGNORECASE).strip()
+    parts = normalized.split()
+    if not parts or parts[0].lower() != "sync":
         return None
+    if len(parts) == 1:
+        return "all", None
+    if len(parts) == 2 and parts[1].lower() == "full":
+        if os.getenv("SYNC_ALLOW_FULL", "false").lower() == "true":
+            return "full", None
+        return "invalid", None
+    if len(parts) == 2:
+        return "space", parts[1].upper()
+    if len(parts) >= 3 and parts[1].lower() == "page":
+        return "page", " ".join(parts[2:])
+    return "invalid", None
 
 
-def maybe_schedule_lazy_sync() -> None:
-    """Schedule at most one automatic sync when the three-hour gate expires."""
+def _resolve_email(client, user_id: str) -> str:
+    """Resolve Slack profile email, caching only non-empty values."""
+    now = time.monotonic()
+    with _identity_lock:
+        cached = _identity_cache.get(user_id)
+        if cached and cached[0] > now:
+            return cached[1]
+        _identity_cache.pop(user_id, None)
+    response = client.users_info(user=user_id)
+    email = (response.get("user", {}).get("profile", {}).get("email") or "").strip().lower()
+    if email:
+        with _identity_lock:
+            _identity_cache[user_id] = (time.monotonic() + IDENTITY_TTL_SECONDS, email)
+    return email
+
+
+def _claim_event(event: dict[str, Any], body: dict[str, Any] | None) -> bool:
+    """Atomically claim an event before dispatching work to a background thread."""
+    envelope = body or {}
+    event_id = envelope.get("event_id") or event.get("event_id")
+    # Event IDs are stable across Slack delivery retries. Use message identity as
+    # a fallback for envelopes without event_id (including direct unit callers).
+    key = str(event_id or ":".join((
+        str(event.get("channel", "")),
+        str(event.get("ts", "")),
+        str(event.get("thread_ts", "")),
+        str(event.get("user", "")),
+    )))
+    now = time.monotonic()
+    with _dedupe_lock:
+        # Prune expired claims and cap memory for long-running processes.
+        expired = [old_key for old_key, timestamp in _seen_events.items()
+                   if now - timestamp >= DEDUPE_TTL_SECONDS]
+        for old_key in expired:
+            _seen_events.pop(old_key, None)
+        if key in _seen_events:
+            logger.info("Skipped duplicate Slack event")
+            return False
+        _seen_events[key] = now
+        while len(_seen_events) > DEDUPE_MAX_EVENTS:
+            oldest_key = min(_seen_events, key=_seen_events.get)
+            _seen_events.pop(oldest_key, None)
+    return True
+
+
+def _claim_cooldown(user_id: str, mode: str) -> bool:
+    """Enforce per-user and all-space/full global manual sync cooldowns."""
+    global _manual_global_at
+    now = time.monotonic()
+    cooldown = max(0, int(os.getenv("SYNC_MANUAL_COOLDOWN_SECONDS", "60")))
+    with _cooldown_lock:
+        previous_user = _manual_by_user.get(user_id, 0.0)
+        if now - previous_user < cooldown:
+            return False
+        if mode in {"all", "full"} and now - _manual_global_at < cooldown:
+            return False
+        _manual_by_user[user_id] = now
+        if mode in {"all", "full"}:
+            _manual_global_at = now
+        return True
+
+
+def _reply(client, channel: str, thread_ts: str, text: str, sources: list[dict] | None = None) -> None:
+    """Post an answer or neutral sync status in the original thread."""
+    client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=text, blocks=build_slack_blocks(text, sources or []))
+
+
+def _run_manual_sync(client, channel: str, thread_ts: str, user_id: str, email: str, command: tuple[str, str | None]) -> None:
+    """Authorize and run one manual sync without returning any document content."""
     global _sync_in_progress
-    now = datetime.now(timezone.utc)
+    mode, value = command
+    neutral = "I couldn't find anything relevant that you have access to."
+    if not email:
+        _reply(client, channel, thread_ts, "I couldn't verify your identity. Please contact an administrator if this continues.")
+        return
+    try:
+        service = get_permission_service()
+        context = service.resolve_request_context(email)
+    except Exception:
+        logger.warning("Sync permission resolution failed")
+        _reply(client, channel, thread_ts, neutral)
+        return
+    if not context.allowed_spaces:
+        _reply(client, channel, thread_ts, neutral)
+        return
+    admin_emails = {item.strip().lower() for item in os.getenv("SYNC_ADMIN_EMAILS", "").split(",") if item.strip()}
+    if mode in {"all", "full"} and admin_emails and email.strip().lower() not in admin_emails:
+        _reply(client, channel, thread_ts, neutral)
+        return
+    allowed = set(context.allowed_spaces)
+    client_api = ConfluenceClient()
+    if mode == "space" and value not in allowed:
+        _reply(client, channel, thread_ts, neutral)
+        return
+    if mode == "page":
+        try:
+            page_id, space_key = client_api.parse_page_ref(value or "")
+            if space_key is None:
+                space_key = client_api.get_page_space_key(page_id)
+            if space_key not in allowed:
+                _reply(client, channel, thread_ts, neutral)
+                return
+        except Exception:
+            _reply(client, channel, thread_ts, neutral)
+            return
+    if mode == "invalid":
+        _reply(client, channel, thread_ts, "Usage: sync, sync <SPACEKEY>, sync page <page ID or URL>, or sync full when enabled.")
+        return
     with _sync_lock:
-        if _sync_in_progress or (
-            _last_sync_at is not None and now - _last_sync_at < SYNC_INTERVAL
-        ):
+        if _sync_in_progress:
+            _reply(client, channel, thread_ts, "A Confluence sync is already in progress.")
             return
         _sync_in_progress = True
     try:
-        answer_pool.submit(_run_claimed_sync, "lazy")
-        logger.info("Scheduled time-gated Confluence sync")
-    except RuntimeError:
-        with _sync_lock:
-            _sync_in_progress = False
-        logger.exception("Could not schedule time-gated Confluence sync")
-
-
-def _run_claimed_sync(trigger: str) -> int:
-    """Execute a sync whose in-progress slot was claimed by its scheduler."""
-    global _last_sync_at, _sync_in_progress
-    try:
-        with _ingestion_lock:
-            count = ingest_local_docs(trigger=trigger)
-        with _sync_lock:
-            _last_sync_at = datetime.now(timezone.utc)
-        return count
+        store = get_vector_store()
+        if store.find_recent_running_run(30):
+            _reply(client, channel, thread_ts, "A Confluence sync is already in progress.")
+            return
+        if not _claim_cooldown(user_id, mode):
+            _reply(client, channel, thread_ts, "Manual sync is on cooldown. Please try again shortly.")
+            return
+        _reply(client, channel, thread_ts, "Confluence sync started. I will post the summary here when it finishes.")
+        if mode == "space":
+            result = sync_space(value or "", trigger="manual")
+        elif mode == "page":
+            result = sync_page(value or "", trigger="page")
+        else:
+            result = sync_all(trigger="manual", full=mode == "full")
+        _reply(client, channel, thread_ts, result.summary)
+    except Exception as exc:
+        logger.warning("Manual sync failed reason=%s", type(exc).__name__)
+        _reply(client, channel, thread_ts, "Confluence sync failed. Please try again later.")
     finally:
         with _sync_lock:
             _sync_in_progress = False
 
 
-def _reply_sync_claimed(client, channel: str, thread_ts: str) -> None:
-    """Reply to a manual sync whose coordinator slot is already claimed."""
+def _reply_to_query(client, channel: str, thread_ts: str, user_id: str, query: str) -> None:
+    """Resolve Slack identity and answer in a worker thread."""
     try:
-        count = _run_claimed_sync("manual")
-        message = f"Confluence sync complete. Indexed {count} chunks."
-    except Exception:
-        logger.exception("Manual Confluence sync failed")
-        message = "Confluence sync failed. Please check the service logs and try again."
+        email = _resolve_email(client, user_id)
+    except Exception as exc:
+        logger.warning("Slack identity lookup failed reason=%s", type(exc).__name__)
+        email = ""
     try:
-        client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=message)
+        result = answer_question(query, email)
     except Exception:
-        logger.exception("Could not send manual sync status to Slack")
+        logger.warning("Failed to answer Slack query", exc_info=True)
+        result = {"answer": "The knowledge base is temporarily unavailable. Please try again later.", "sources": []}
+    _reply(client, channel, thread_ts, result.get("answer", "I couldn't generate a response."), result.get("sources", []))
 
 
-def _is_sync_command(query: str) -> bool:
-    return bool(re.search(r"\bsync\b", query, flags=re.IGNORECASE))
-
-# Initialize Slack Bolt App safely
-slack_app = App(
-    token=os.environ.get("SLACK_BOT_TOKEN"),
-    signing_secret=os.environ.get("SLACK_SIGNING_SECRET"),
-    process_before_response=True
-)
-
-slack_handler = SlackRequestHandler(slack_app)
-
-
-def _reply_to_query(client, channel: str, thread_ts: str, user_id: str, query: str):
-    try:
-        response = client.users_info(user=user_id)
-        user_email = response.get("user", {}).get("profile", {}).get("email") or ""
-        logger.info("Slack query identity resolved user_id=%s email_available=%s", user_id, bool(user_email))
-    except Exception:
-        logger.warning("Could not look up Slack email for %s", user_id, exc_info=True)
-        user_email = ""
-
-    try:
-        logger.info("Processing Slack query for user_id=%s email_available=%s", user_id, bool(user_email))
-        answer = answer_question(query, user_email)
-    except Exception:
-        logger.exception("Failed to answer Slack query")
-        answer = "I could not search the knowledge base right now. Please try again later."
-
-    answer_body = answer.get("answer", "I couldn't generate a response.") if isinstance(answer, dict) else str(answer)
-    sources = answer.get("sources", []) if isinstance(answer, dict) else []
-    logger.info("Sending Slack response citations=%s", [source.get("url") for source in sources])
-    client.chat_postMessage(
-        channel=channel,
-        thread_ts=thread_ts,
-        text=answer_body,
-        blocks=build_slack_blocks(answer_body, sources),
-    )
-
-
-def _submit_query(client, event: dict, query: str):
-    global _sync_in_progress
+def _submit_query(client, event: dict, query: str, body: dict[str, Any] | None = None) -> None:
+    """Dispatch either a recognized sync command or a normal RAG question."""
+    user_id = event.get("user")
+    if not user_id or not query or not _claim_event(event, body):
+        return
     channel = event["channel"]
     thread_ts = event.get("thread_ts") or event["ts"]
-    user_id = event.get("user")
-    if not user_id or not query:
-        return
-    if _is_sync_command(query):
-        with _sync_lock:
-            already_running = _sync_in_progress
-            if not already_running:
-                _sync_in_progress = True
-        if already_running:
-            answer_pool.submit(client.chat_postMessage, channel=channel, thread_ts=thread_ts,
-                               text="A Confluence sync is already in progress.")
-        else:
+    command = parse_sync_command(query)
+    if command is not None:
+        def sync_worker() -> None:
             try:
-                answer_pool.submit(_reply_sync_claimed, client, channel, thread_ts)
-            except RuntimeError:
-                with _sync_lock:
-                    _sync_in_progress = False
-                logger.exception("Could not schedule manual Confluence sync")
-                answer_pool.submit(client.chat_postMessage, channel=channel, thread_ts=thread_ts,
-                                   text="Confluence sync could not be scheduled. Please try again.")
+                email = _resolve_email(client, user_id)
+            except Exception as exc:
+                logger.warning("Slack identity lookup failed reason=%s", type(exc).__name__)
+                email = ""
+            _run_manual_sync(client, channel, thread_ts, user_id, email, command)
+        answer_pool.submit(sync_worker)
         return
     answer_pool.submit(_reply_to_query, client, channel, thread_ts, user_id, query)
 
 
-@slack_app.event("app_mention")
-def handle_mention(event, client):
-    query = re.sub(r"<@[^>]+>", "", event.get("text", "")).strip()
-    _submit_query(client, event, query)
-
-
-@slack_app.message("")
-def handle_direct_message(message, client):
-    if message.get("channel_type") != "im" or message.get("subtype"):
+def maybe_schedule_lazy_sync() -> None:
+    """Schedule stale DB-backed incremental sync without blocking Slack delivery."""
+    global _sync_in_progress
+    try:
+        store = get_vector_store()
+        sources = [row for row in store.list_sources() if row.get("provider") == "confluence"]
+    except Exception:
+        logger.warning("Could not check sync freshness")
         return
-    _submit_query(client, message, message.get("text", "").strip())
+    now = datetime.now(timezone.utc)
+    interval = int(os.getenv("SYNC_INTERVAL_SECONDS", "10800"))
+    configured = set(get_target_spaces())
+    indexed = {str(row.get("space_key", "")).upper(): row for row in sources}
+    target_spaces = configured or set(indexed)
+    stale = not target_spaces or any(space not in indexed for space in target_spaces)
+    stamps = [indexed[space].get("last_synced_at") for space in target_spaces if space in indexed]
+    if any(stamp is None for stamp in stamps):
+        stale = True
+    if stamps and not stale:
+        oldest = min(stamp.astimezone(timezone.utc) for stamp in stamps)
+        stale = (now - oldest).total_seconds() >= interval
+    if not stale:
+        return
+    with _sync_lock:
+        if _sync_in_progress:
+            return
+        _sync_in_progress = True
+
+    def worker() -> None:
+        global _sync_in_progress
+        try:
+            result = sync_all(trigger="scheduled")
+            logger.info("Scheduled sync finished summary=%s", result.summary)
+        except Exception:
+            logger.warning("Scheduled sync failed", exc_info=True)
+        finally:
+            with _sync_lock:
+                _sync_in_progress = False
+
+    try:
+        answer_pool.submit(worker)
+    except RuntimeError:
+        with _sync_lock:
+            _sync_in_progress = False
+        logger.warning("Could not schedule stale sync")
+
+
+def schedule_startup_sync():
+    """Schedule initial incremental sync on the background worker pool."""
+    global _sync_in_progress
+    with _sync_lock:
+        if _sync_in_progress:
+            return None
+        _sync_in_progress = True
+
+    def worker() -> SyncResult:
+        global _sync_in_progress
+        try:
+            return sync_all(trigger="startup")
+        except Exception:
+            logger.warning("Startup sync failed", exc_info=True)
+            return SyncResult(errors=1)
+        finally:
+            with _sync_lock:
+                _sync_in_progress = False
+
+    try:
+        return answer_pool.submit(worker)
+    except RuntimeError:
+        with _sync_lock:
+            _sync_in_progress = False
+        logger.warning("Could not schedule startup sync")
+        return None
+
+
+def run_ingestion_sync(trigger: str = "manual") -> int:
+    """Backward-compatible wrapper returning indexed chunk count."""
+    return sync_all(trigger=trigger).chunks_upserted
+
+
+if App is not None and os.environ.get("SLACK_BOT_TOKEN") and os.environ.get("SLACK_SIGNING_SECRET"):
+    # Listeners only enqueue work and return immediately. Let Bolt acknowledge
+    # the signed request without waiting for slow RAG work, avoiding Slack retry
+    # storms after cold starts or long idle periods.
+    slack_app = App(token=os.environ.get("SLACK_BOT_TOKEN"), signing_secret=os.environ.get("SLACK_SIGNING_SECRET"), process_before_response=False)
+    slack_handler = SlackRequestHandler(slack_app)
+
+    @slack_app.event("app_mention")
+    def handle_mention(event, client, body=None):
+        query = re.sub(r"<@[^>]+>", "", event.get("text", "")).strip()
+        _submit_query(client, event, query, body)
+
+    @slack_app.message("")
+    def handle_direct_message(message, client, body=None):
+        if message.get("channel_type") != "im" or message.get("subtype"):
+            return
+        _submit_query(client, message, message.get("text", "").strip(), body)
+else:
+    slack_app = None
+    slack_handler = None

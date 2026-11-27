@@ -1,0 +1,188 @@
+"""Confluence Cloud REST client with bounded retries and safe errors."""
+from __future__ import annotations
+
+import logging
+import os
+import re
+import time
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any
+from urllib.parse import urljoin, urlparse
+
+import requests
+from requests.auth import HTTPBasicAuth
+
+logger = logging.getLogger(__name__)
+
+
+class ConfluenceRequestError(RuntimeError):
+    """A Confluence request failed without exposing response content."""
+
+    def __init__(self, reason: str, status_code: int | None = None) -> None:
+        super().__init__(reason)
+        self.status_code = status_code
+
+
+class ConfluenceClient:
+    """REST v2 page client and REST v1 permission endpoint adapter."""
+
+    def __init__(self, session: requests.Session | None = None) -> None:
+        self.base_url = os.getenv("CONFLUENCE_URL", "").strip().rstrip("/")
+        self.username = os.getenv("CONFLUENCE_USERNAME", "").strip()
+        self.token = os.getenv("CONFLUENCE_API_TOKEN", "").strip()
+        self.session = session or requests.Session()
+        self.auth = HTTPBasicAuth(self.username, self.token)
+        self.timeout = (5, 20)
+        self.max_attempts = 4
+
+    def _request(self, method: str, path_or_url: str, **kwargs: Any) -> requests.Response:
+        """Issue a request with retries for throttling and transient server errors."""
+        url = path_or_url if path_or_url.startswith("https://") else self.base_url + path_or_url
+        for attempt in range(self.max_attempts):
+            try:
+                response = self.session.request(method, url, auth=self.auth, timeout=self.timeout, **kwargs)
+            except requests.RequestException as exc:
+                if attempt + 1 == self.max_attempts:
+                    raise ConfluenceRequestError("transport_error") from exc
+                time.sleep(min(2 ** attempt, 8))
+                continue
+            if response.status_code == 429 or response.status_code >= 500:
+                if attempt + 1 == self.max_attempts:
+                    raise ConfluenceRequestError("transient_http_error", response.status_code)
+                retry_after = response.headers.get("Retry-After", "")
+                try:
+                    delay = min(float(retry_after), 30) if retry_after else min(2 ** attempt, 8)
+                except ValueError:
+                    delay = min(2 ** attempt, 8)
+                time.sleep(delay)
+                continue
+            if response.status_code >= 400:
+                raise ConfluenceRequestError("http_error", response.status_code)
+            return response
+        raise ConfluenceRequestError("request_exhausted")
+
+    def get_space_id(self, space_key: str) -> str:
+        """Resolve a key to a numeric/opaque Confluence space ID."""
+        response = self._request("GET", "/api/v2/spaces", params={"keys": space_key, "limit": 1})
+        rows = response.json().get("results", [])
+        if not rows or not rows[0].get("id"):
+            raise ConfluenceRequestError("space_not_found")
+        return str(rows[0]["id"])
+
+    def list_pages(self, space_id: str, status: str) -> tuple[list[dict[str, Any]], bool]:
+        """Return all pages for one status and whether cursor pagination completed."""
+        if status not in {"current", "archived"}:
+            raise ValueError("status must be current or archived")
+        url = self.base_url + "/api/v2/pages"
+        params: dict[str, Any] | None = {"space-id": space_id, "status": status, "limit": 100}
+        pages: list[dict[str, Any]] = []
+        try:
+            while url:
+                response = self._request("GET", url, params=params)
+                data = response.json()
+                for item in data.get("results", []):
+                    version = item.get("version") or {}
+                    pages.append({
+                        "id": str(item.get("id", "")), "title": item.get("title") or "Untitled",
+                        "status": item.get("status") or status, "version": int(version.get("number") or 1),
+                        "updated_at": version.get("createdAt"),
+                    })
+                next_url = data.get("_links", {}).get("next")
+                url = urljoin(self.base_url + "/", next_url) if next_url else ""
+                params = None
+        except (ConfluenceRequestError, ValueError, KeyError):
+            return pages, False
+        return pages, True
+
+    def get_page_space_key(self, page_id: str) -> str:
+        """Resolve the space key that contains a page ID."""
+        response = self._request("GET", f"/api/v2/pages/{page_id}")
+        data = response.json()
+        space_id = data.get("spaceId")
+        if not space_id:
+            raise ConfluenceRequestError("page_space_unknown")
+        spaces = self._request("GET", f"/api/v2/spaces/{space_id}").json()
+        key = spaces.get("key")
+        if not key:
+            raise ConfluenceRequestError("page_space_unknown")
+        return str(key).upper()
+
+    def get_page_body(self, page_id: str) -> str:
+        """Fetch one page storage body."""
+        response = self._request("GET", f"/api/v2/pages/{page_id}", params={"body-format": "storage"})
+        data = response.json()
+        return str(data.get("body", {}).get("storage", {}).get("value", ""))
+
+    def get_page_restrictions(self, page_id: str, cache: dict[str, bool | None] | None = None) -> bool | None:
+        """Return effective restrictions across the page and every ancestor.
+
+        Unknown is returned unless every ancestor and the page itself were fetched.
+        Callers can pass a sync-local cache to avoid repeated shared-ancestor reads.
+        """
+        if cache is not None and page_id in cache:
+            return cache[page_id]
+        chain_cache: dict[str, bool | None] = cache if cache is not None else {}
+        try:
+            current = str(page_id)
+            restricted = False
+            visited: set[str] = set()
+            while current:
+                if current in visited:
+                    return None
+                visited.add(current)
+                if current in chain_cache:
+                    own = chain_cache[current]
+                else:
+                    own = self._direct_read_restriction(current)
+                    chain_cache[current] = own
+                if own is None:
+                    chain_cache[str(page_id)] = None
+                    return None
+                restricted = restricted or own
+                response = self._request("GET", f"/api/v2/pages/{current}")
+                parent = response.json().get("parentId")
+                current = str(parent) if parent else ""
+            chain_cache[str(page_id)] = restricted
+            return restricted
+        except (ConfluenceRequestError, ValueError, KeyError, TypeError):
+            chain_cache[str(page_id)] = None
+            logger.warning("Could not read effective restrictions for page_id=%s; treating as unknown", page_id)
+            return None
+
+    def _direct_read_restriction(self, page_id: str) -> bool | None:
+        """Read restrictions set directly on one page."""
+        response = self._request("GET", f"/rest/api/content/{page_id}/restriction/byOperation/read", params={"expand": "restrictions.user,restrictions.group"})
+        payload = response.json()
+        restrictions = payload.get("restrictions") if isinstance(payload, dict) else None
+        if not isinstance(restrictions, dict):
+            return None
+        collections = []
+        for kind in ("user", "group"):
+            entry = restrictions.get(kind)
+            if not isinstance(entry, dict) or not isinstance(entry.get("results"), list):
+                return None
+            results = entry["results"]
+            if results:
+                return True
+            links = entry.get("_links", {})
+            if entry.get("size", 0) or (isinstance(links, dict) and links.get("next")):
+                # An empty first page cannot prove the operation is unrestricted.
+                return None
+            collections.append(results)
+        users, groups = collections
+        return bool(users or groups)
+
+    @staticmethod
+    def parse_page_ref(value: str) -> tuple[str, str | None]:
+        """Parse a page ID or URL into ID and optional space key."""
+        raw = (value or "").strip()
+        if raw.isdigit():
+            return raw, None
+        parsed = urlparse(raw)
+        match = re.search(r"/spaces/([^/]+)/pages/(\d+)", parsed.path, re.IGNORECASE)
+        if match:
+            return match.group(2), match.group(1).upper()
+        match = re.search(r"/pages/(\d+)", parsed.path, re.IGNORECASE)
+        if match:
+            return match.group(1), None
+        raise ValueError("Expected a Confluence page ID or URL")
