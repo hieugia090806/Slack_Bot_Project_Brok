@@ -47,13 +47,12 @@ def _static_spaces(email: str) -> set[str]:
     return set()
 
 
-def _write_static_grants(store, email: str, spaces: set[str], expires=None) -> None:
-    """Write short-lived fallback grants without creating static denials."""
+def _write_static_grants(store, email: str, spaces: set[str]) -> None:
+    """Write permanent fallback grants without creating static denials."""
     if not spaces:
         return
-    expiry = expires or (datetime.now(timezone.utc) + timedelta(seconds=max(1, int(os.getenv("PERMISSION_STATIC_TTL_SECONDS", "300")))))
     for space in sorted(spaces):
-        store.upsert_permission(email, space, True, None, expiry, "static_env")
+        store.upsert_permission(email, space, True, None, None, "static_env")
 
 
 def _log_static_fallback_count() -> None:
@@ -365,6 +364,7 @@ class PermissionService:
             context.stats["errors"] += 1
             raise StoreUnavailableError("Permission source lookup failed") from exc
         space_keys = sorted({str(source["space_key"]).strip().upper() for source in sources if source.get("space_key")} | {key.upper() for key in __import__("src.space_config", fromlist=["get_target_spaces"]).get_target_spaces()})
+        static_spaces = _static_spaces(normalized)
         try:
             cached_rows = self.store.get_cached_permissions(normalized, space_keys)
         except StoreUnavailableError:
@@ -379,7 +379,17 @@ class PermissionService:
         stale: list[str] = []
         for space in space_keys:
             row = cached_rows.get(space)
-            if row and row["expires_at"] > now:
+            if row and row.get("permission_source") == "static_env" and space in static_spaces:
+                if row.get("expires_at") is not None or not row.get("can_read"):
+                    _write_static_grants(self.store, normalized, {space})
+                    row["expires_at"] = None
+                    row["can_read"] = True
+                context.stats["cache_hits"] += 1
+                if row.get("can_read"):
+                    context.allowed_spaces.append(space)
+                else:
+                    context.stats["denials"] += 1
+            elif row and row.get("permission_source") != "static_env" and row.get("expires_at") is not None and row["expires_at"] > now:
                 context.stats["cache_hits"] += 1
                 if row["can_read"]:
                     context.allowed_spaces.append(space)
@@ -403,7 +413,6 @@ class PermissionService:
             except PermissionCheckError as exc:
                 lookup_status = "error"
                 logger.warning("Permission check denied reason=lookup_error code=%s", exc.status_code or "transport")
-        static_spaces = _static_spaces(normalized)
         if account_id is None:
             reason = "lookup_error" if lookup_status == "error" else "lookup_unavailable" if lookup_status == "unavailable" else "account_not_found"
             logger.warning("Permission check denied reason=%s", reason)
@@ -471,8 +480,7 @@ class PermissionService:
             # Static access may help only when the live permission result is indeterminate.
             context.allowed_spaces.extend(sorted(static_spaces & set(stale)))
             context.decision_path = "static_env"
-            expiry = now + timedelta(seconds=max(1, int(os.getenv("PERMISSION_STATIC_TTL_SECONDS", "300"))))
-            _write_static_grants(self.store, normalized, static_spaces & set(stale), expiry)
+            _write_static_grants(self.store, normalized, static_spaces & set(stale))
             logger.warning("Permission check fallback reason=static_fallback_used")
         context.allowed_spaces = sorted(set(context.allowed_spaces))
         return context
