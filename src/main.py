@@ -80,7 +80,7 @@ app = FastAPI(title="Slack RAG Bot (Brok)", version="1.1.0", lifespan=lifespan)
 _WORKER_LEASE_SECONDS = 240
 _WORKER_RENEW_SECONDS = 60
 _WORKER_RENEW_JOIN_SECONDS = 40
-_WORKER_MAX_JOBS_PER_INVOCATION = min(10, max(1, int(os.getenv("EMBEDDING_WORKER_MAX_JOBS", "10"))))
+_WORKER_MAX_JOBS_PER_INVOCATION = min(25, max(1, int(os.getenv("EMBEDDING_WORKER_MAX_JOBS", "25"))))
 
 
 def _renew_embedding_lease(store, job_id, lease_token: str, stop: Event, lost: Event, ownership_lock=None) -> None:
