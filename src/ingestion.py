@@ -153,6 +153,20 @@ def _page_metadata(base_url: str, space_key: str, page: dict[str, Any], restrict
     }
 
 
+def _complete_already_indexed_job(store, source_id, external_doc_id: str, content_hash: str | None) -> None:
+    """Reconcile a queued job only when the repository confirms exact content is indexed."""
+    if not content_hash:
+        return
+    complete = getattr(store, "complete_embedding_job_if_indexed", None)
+    if complete is None:
+        return
+    try:
+        complete(source_id, external_doc_id, content_hash)
+    except Exception:
+        # Queue reconciliation is best-effort; the worker can safely retry later.
+        logger.warning("Could not reconcile indexed embedding job page_id=%s", external_doc_id)
+
+
 def _sync_space_dry_run(space_key: str, *, store, client, full: bool = False, only_page_id: str | None = None) -> SyncResult:
     """List and classify pages without body reads, embeddings, or writes."""
     result = SyncResult(spaces=[space_key])
@@ -248,6 +262,8 @@ def _process_page(
             return outcome, False
         if action == "unchanged":
             outcome.unchanged += 1
+            if old and old.get("lifecycle_status") == "active" and store.count_chunks(old["document_id"]) > 0:
+                _complete_already_indexed_job(store, source_id, page_id, old.get("content_hash"))
             if os.getenv("SYNC_REFRESH_RESTRICTIONS", "true").lower() == "true" and old and old.get("lifecycle_status") == "active":
                 state = client.get_page_restrictions(page_id, restriction_cache)
                 if state is True:
@@ -280,6 +296,7 @@ def _process_page(
 
         content_hash = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
         if old and old.get("content_hash") == content_hash and old.get("lifecycle_status") == "active" and store.count_chunks(old["document_id"]) > 0:
+            _complete_already_indexed_job(store, source_id, page_id, content_hash)
             state = client.get_page_restrictions(page_id, restriction_cache)
             if state is True:
                 outcome.restricted += 1
@@ -360,6 +377,7 @@ def _process_page(
             except Exception:
                 logger.exception("Could not restore document checkpoint after chunk replacement failure page_id=%s", page_id)
             raise
+        _complete_already_indexed_job(store, source_id, page_id, content_hash)
         if action == "new":
             outcome.new += 1
         else:
@@ -387,17 +405,6 @@ def _configured_and_indexed_spaces(store) -> list[str]:
     except Exception:
         logger.warning("Could not list persisted sources; using configured spaces")
     return spaces
-
-
-def _finalize_stale_runs(store) -> None:
-    """Close abandoned running audit rows using the store's existing age threshold."""
-    marker = getattr(store, "mark_stale_sync_runs", None)
-    if marker is None:
-        return
-    try:
-        marker()
-    except Exception:
-        logger.warning("Could not finalize stale sync run records", exc_info=True)
 
 
 def _sync_space_impl(space_key: str, trigger: str = "manual", full: bool = False, *, store=None, client=None, only_page_id: str | None = None, dry_run: bool = False) -> SyncResult:
@@ -541,7 +548,6 @@ def sync_space(space_key: str, trigger: str = "manual", full: bool = False, *, s
         return SyncResult(spaces=[space_key], skipped=True, skip_reason="sync already running", status="skipped")
     begin_embedding_recovery_window()
     try:
-        _finalize_stale_runs(store)
         if store.find_recent_running_run(30):
             return SyncResult(spaces=[space_key], skipped=True, skip_reason="sync already running", status="skipped")
         if dry_run:
@@ -564,7 +570,6 @@ def sync_all(trigger: str = "scheduled", full: bool = False, *, store=None, clie
         return aggregate
     begin_embedding_recovery_window()
     try:
-        _finalize_stale_runs(store)
         recent = store.find_recent_running_run(30)
         if recent:
             aggregate.skipped = True
@@ -608,7 +613,6 @@ def sync_page(page_id_or_url: str, trigger: str = "page", full: bool = False, *,
         return SyncResult(spaces=[space_key], skipped=True, skip_reason="sync already running", status="skipped")
     begin_embedding_recovery_window()
     try:
-        _finalize_stale_runs(store)
         if store.find_recent_running_run(30):
             return SyncResult(spaces=[space_key], skipped=True, skip_reason="sync already running", status="skipped")
         return _sync_space_impl(space_key, trigger, full, store=store, client=client, only_page_id=page_id)

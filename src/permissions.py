@@ -143,15 +143,11 @@ class PermissionCheckError(RuntimeError):
 class ConfluencePermissionChecker(Protocol):
     """Injectable interface for live Confluence authorization checks."""
 
-    def resolve_account_id(self, email: str) -> str | None:
-        """Resolve an email to one unambiguous Atlassian account ID."""
-        ...
-
-    def can_read_space(self, account_id: str, space_key: str) -> bool:
+    def can_read_space(self, email: str, space_key: str) -> bool:
         """Return a clean allow/deny result for a Confluence space."""
         ...
 
-    def can_read_page(self, account_id: str, page_id: str) -> bool:
+    def can_read_page(self, email: str, page_id: str) -> bool:
         """Return a clean allow/deny result for one Confluence page."""
         ...
 
@@ -323,17 +319,17 @@ class ConfluenceCloudChecker:
         page_id = results[0].get("homepageId") or homepage.get("id")
         return str(page_id) if page_id else None
 
-    def can_read_space(self, account_id: str, space_key: str) -> bool:
+    def can_read_space(self, email: str, space_key: str) -> bool:
         """Probe read access on the space homepage."""
         homepage = self._space_homepage(space_key)
-        return self.can_read_page(account_id, homepage) if homepage else False
+        return self.can_read_page(email, homepage) if homepage else False
 
-    def can_read_page(self, account_id: str, page_id: str) -> bool:
-        """Check content read permission with Atlassian's v1 permission endpoint."""
+    def can_read_page(self, email: str, page_id: str) -> bool:
+        """Check content read permission using the normalized email identity."""
         data = self._request(
             "POST",
             f"/rest/api/content/{page_id}/permission/check",
-            json_body={"subject": {"type": "user", "identifier": account_id}, "operation": "read"},
+            json_body={"subject": {"type": "user", "identifier": email}, "operation": "read"},
         )
         decision = data.get("hasPermission")
         if not isinstance(decision, bool):
@@ -387,7 +383,6 @@ class PermissionService:
             context.stats["errors"] += 1
             raise StoreUnavailableError("Permission cache read failed") from exc
         now = datetime.now(timezone.utc)
-        context.account_id = next((str(row.get("confluence_account_id")) for row in cached_rows.values() if row.get("confluence_account_id")), None)
         stale: list[str] = []
         for space in space_keys:
             row = cached_rows.get(space)
@@ -413,19 +408,10 @@ class PermissionService:
             context.decision_path = "cache" if cached_rows else "none"
             return context
 
-        account_id = context.account_id
-        lookup_status = "found" if account_id else "not_found"
-        if account_id is None:
-            outcomes = lookup_outcomes(self.checker, normalized) if isinstance(self.checker, ConfluenceCloudChecker) else None
-            context.strategy_results = outcomes or []
-            try:
-                account_id = next((item.account_id for item in outcomes or [] if item.status == "found"), None) if outcomes is not None else self.checker.resolve_account_id(normalized)
-                if outcomes is not None:
-                    lookup_status = outcomes[0].status if outcomes and outcomes[0].strategy == "lookup_cache" else "error" if any(item.status == "error" for item in outcomes) else "unavailable" if all(item.status == "unavailable" for item in outcomes) else "not_found"
-            except PermissionCheckError as exc:
-                lookup_status = "error"
-                logger.warning("Permission check denied reason=lookup_error code=%s", exc.status_code or "transport")
-        if account_id is None:
+        # Use the verified email for live checks; no account ID lookup is needed.
+        identity = normalized
+        lookup_status = "found" if identity else "not_found"
+        if identity is None:
             reason = "lookup_error" if lookup_status == "error" else "lookup_unavailable" if lookup_status == "unavailable" else "account_not_found"
             if lookup_status == "unavailable":
                 outcomes = context.strategy_results
@@ -452,14 +438,14 @@ class PermissionService:
                 )
             context.stats["denials"] += len(stale) if not context.allowed_spaces else 0
             return context
-        context.account_id = account_id
+        context.account_id = None
         context.decision_path = "live"
         ttl_grant = int(os.getenv("PERMISSION_CACHE_TTL_SECONDS", "900"))
         ttl_deny = int(os.getenv("PERMISSION_NEGATIVE_TTL_SECONDS", "300"))
 
         def check_space(space_key: str) -> tuple[str, bool | None, str | None]:
             try:
-                decision = self.checker.can_read_space(account_id, space_key)
+                decision = self.checker.can_read_space(normalized, space_key)
                 if not isinstance(decision, bool):
                     raise PermissionCheckError("ambiguous_space_result")
                 return space_key, decision, None
@@ -492,7 +478,7 @@ class PermissionService:
                 continue
             expires = now + timedelta(seconds=ttl_grant if grant else ttl_deny)
             try:
-                self.store.upsert_permission(normalized, space, grant, account_id, expires)
+                self.store.upsert_permission(normalized, space, grant, None, expires)
             except StoreUnavailableError as exc:
                 logger.warning("Permission cache write failed type=%s sqlstate=%s", type(exc).__name__, getattr(exc, "pgcode", None) or getattr(exc, "sqlstate", None) or "-")
                 raise
@@ -505,12 +491,6 @@ class PermissionService:
                 context.allowed_spaces.append(space)
             else:
                 context.stats["denials"] += 1
-        if context.stats["errors"] and static_spaces:
-            # Static access may help only when the live permission result is indeterminate.
-            context.allowed_spaces.extend(sorted(static_spaces & set(stale)))
-            context.decision_path = "static_env"
-            _write_static_grants(self.store, normalized, static_spaces & set(stale))
-            logger.warning("Permission check fallback reason=static_fallback_used")
         context.allowed_spaces = sorted(set(context.allowed_spaces))
         return context
 
@@ -586,9 +566,7 @@ class PermissionService:
                 decisions[page_id] = cached
         def check_page(page_id: str) -> tuple[str, bool | None, str | None]:
             try:
-                if not context.account_id:
-                    return page_id, None, "account_id_unavailable"
-                decision = self.checker.can_read_page(context.account_id, page_id)
+                decision = self.checker.can_read_page(context.email, page_id)
                 if not isinstance(decision, bool):
                     raise PermissionCheckError("ambiguous_page_result")
                 return page_id, decision, None

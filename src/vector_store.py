@@ -213,7 +213,13 @@ class PostgresVectorStore:
             raise ValueError("Embedding result count mismatch")
         with cursor(statement_timeout=int(os.getenv("SYNC_STATEMENT_TIMEOUT_SECONDS", "120")) * 1000) as cur:
             cur.execute(
-                "SELECT j.payload->>'content_hash' AS content_hash FROM public.embedding_jobs j "
+                "SELECT j.payload->>'content_hash' AS content_hash, "
+                "(SELECT d.content_hash FROM public.documents d WHERE d.source_id=j.source_id "
+                "AND d.external_doc_id=j.external_doc_id AND d.lifecycle_status='active' LIMIT 1) AS indexed_content_hash, "
+                "EXISTS (SELECT 1 FROM public.documents d JOIN public.document_chunks c ON c.document_id=d.document_id "
+                "WHERE d.source_id=j.source_id AND d.external_doc_id=j.external_doc_id "
+                "AND d.lifecycle_status='active') AS has_indexed_chunks "
+                "FROM public.embedding_jobs j "
                 "JOIN public.embedding_worker_state s ON s.singleton=true "
                 "WHERE j.job_id=%s AND j.lease_token=%s AND j.lease_until>now() "
                 "AND s.lease_token=%s AND s.lease_until>now() FOR UPDATE OF j,s",
@@ -223,7 +229,24 @@ class PostgresVectorStore:
             if not current_job:
                 return -1
             if current_job["content_hash"] != payload.get("content_hash"):
+                cur.execute(
+                    "UPDATE public.embedding_jobs SET status='pending_embedding',next_attempt_at=now(), "
+                    "lease_until=NULL,lease_token=NULL,updated_at=now() WHERE job_id=%s AND lease_token=%s",
+                    (job["job_id"], lease_token),
+                )
                 cur.execute("UPDATE public.embedding_worker_state SET lease_until=NULL,lease_token=NULL,last_worker_status='idle' WHERE singleton=true AND lease_token=%s", (lease_token,))
+                return 0
+            if (current_job["indexed_content_hash"] is not None
+                    and current_job["indexed_content_hash"] != payload.get("content_hash")
+                    and current_job["has_indexed_chunks"]):
+                # A newer direct sync already committed chunks; this queued
+                # payload is obsolete and must not overwrite that document.
+                cur.execute(
+                    "UPDATE public.embedding_jobs SET status='indexed',lease_until=NULL,lease_token=NULL, "
+                    "last_error=NULL,updated_at=now() WHERE job_id=%s AND lease_token=%s",
+                    (job["job_id"], lease_token),
+                )
+                cur.execute("UPDATE public.embedding_worker_state SET lease_until=NULL,lease_token=NULL,last_worker_status='idle',updated_at=now() WHERE singleton=true AND lease_token=%s", (lease_token,))
                 return 0
             cur.execute(
                 "INSERT INTO public.documents(source_id,external_doc_id,title,source_version,source_updated_at,lifecycle_status,content_hash,source_url) "
@@ -247,6 +270,22 @@ class PostgresVectorStore:
             cur.execute("UPDATE public.embedding_jobs SET status='indexed',lease_until=NULL,lease_token=NULL,last_error=NULL,updated_at=now() WHERE job_id=%s AND lease_token=%s", (job["job_id"], lease_token))
             cur.execute("UPDATE public.embedding_worker_state SET lease_until=NULL,lease_token=NULL,last_worker_status='idle',updated_at=now() WHERE singleton=true AND lease_token=%s", (lease_token,))
         return len(rows)
+
+    def complete_embedding_job_if_indexed(self, source_id, external_doc_id: str, content_hash: str) -> bool:
+        """Close only an unleased queued job whose exact content is already chunked."""
+        with cursor() as cur:
+            cur.execute(
+                "UPDATE public.embedding_jobs j SET status='indexed',lease_until=NULL,lease_token=NULL,last_error=NULL,updated_at=now() "
+                "WHERE j.source_id=%s AND j.external_doc_id=%s AND j.status IN ('pending_embedding','failed') "
+                "AND (j.lease_until IS NULL OR j.lease_until<=now()) "
+                "AND j.payload->>'content_hash'=%s AND EXISTS ("
+                "SELECT 1 FROM public.documents d WHERE d.source_id=j.source_id "
+                "AND d.external_doc_id=j.external_doc_id AND d.lifecycle_status='active' "
+                "AND d.content_hash=%s AND EXISTS (SELECT 1 FROM public.document_chunks c "
+                "WHERE c.document_id=d.document_id))",
+                (source_id, external_doc_id, content_hash, content_hash),
+            )
+            return cur.rowcount > 0
 
     def release_embedding_worker(self, lease_token: str, status: str = "idle") -> None:
         """Release only the singleton worker lease held by the supplied token."""
@@ -401,9 +440,9 @@ class PostgresVectorStore:
             )
 
     def find_recent_running_run(self, within_minutes: int = 30):
-        """Return one running sync ID newer than the requested age."""
+        """Return any running sync ID; age alone cannot prove its process stopped."""
         with cursor() as cur:
-            cur.execute("SELECT sync_run_id FROM public.sync_runs WHERE status='running' AND started_at>now()-(%s * interval '1 minute') LIMIT 1", (within_minutes,))
+            cur.execute("SELECT sync_run_id FROM public.sync_runs WHERE status='running' ORDER BY started_at LIMIT 1")
             row = cur.fetchone()
             return row["sync_run_id"] if row else None
 
@@ -492,11 +531,6 @@ class PostgresVectorStore:
             sync_issues = cur.fetchall()
         return {"missing_by_space": missing_by_space, "missing_sample": missing_sample, "jobs_by_space": jobs_by_space,
                 "failed_jobs": failed_jobs, "pending_jobs": pending_jobs, "leased_jobs": leased_jobs, "sync_issues": sync_issues}
-
-    def mark_stale_sync_runs(self) -> None:
-        """Mark sync rows older than thirty minutes failed."""
-        with cursor() as cur:
-            cur.execute("UPDATE public.sync_runs SET status='failed',finished_at=now() WHERE status='running' AND started_at<now()-interval '30 minutes'")
 
     def insert_query_log(self, **values: Any) -> None:
         """Attempt one audit insert; logging failures never change the answer."""
