@@ -413,6 +413,86 @@ class PostgresVectorStore:
             cur.execute("SELECT source_id,trigger_type,status,pages_checked,pages_changed,pages_deleted,chunks_upserted,started_at,finished_at FROM public.sync_runs ORDER BY started_at DESC LIMIT %s", (max(1, min(limit, 100)),))
             return cur.fetchall()
 
+    def operational_status(self) -> dict[str, Any]:
+        """Read-only aggregate snapshot for authorized operational commands."""
+        with cursor() as cur:
+            cur.execute(
+                "SELECT count(*) FILTER (WHERE lifecycle_status='active') AS active_documents, "
+                "count(*) FILTER (WHERE lifecycle_status IS DISTINCT FROM 'active') AS inactive_documents, "
+                "count(*) AS total_documents, "
+                "count(*) FILTER (WHERE EXISTS (SELECT 1 FROM public.document_chunks c WHERE c.document_id=d.document_id)) AS documents_with_chunks, "
+                "count(*) FILTER (WHERE lifecycle_status='active' AND NOT EXISTS (SELECT 1 FROM public.document_chunks c WHERE c.document_id=d.document_id)) AS active_without_chunks "
+                "FROM public.documents d"
+            )
+            documents = cur.fetchone()
+            cur.execute(
+                "SELECT count(*) AS total_chunks, count(*) FILTER (WHERE embedding IS NOT NULL) AS embedded_chunks, "
+                "count(*) FILTER (WHERE embedding IS NULL) AS missing_embeddings FROM public.document_chunks"
+            )
+            chunks = cur.fetchone()
+            cur.execute("SELECT count(*) AS n FROM public.knowledge_sources WHERE provider='confluence'")
+            sources = cur.fetchone()
+            cur.execute("SELECT status,count(*) AS n FROM public.embedding_jobs GROUP BY status ORDER BY status")
+            jobs = cur.fetchall()
+            cur.execute(
+                "SELECT s.space_key,s.last_synced_at,r.status AS latest_run_status,r.started_at AS latest_run_started_at "
+                "FROM public.knowledge_sources s LEFT JOIN LATERAL (SELECT status,started_at FROM public.sync_runs "
+                "WHERE source_id=s.source_id ORDER BY started_at DESC LIMIT 1) r ON true "
+                "WHERE s.provider='confluence' ORDER BY s.space_key"
+            )
+            spaces = cur.fetchall()
+        return {"documents": documents, "chunks": chunks, "source_count": sources["n"], "jobs": jobs, "spaces": spaces}
+
+    def operational_diagnostics(self) -> dict[str, Any]:
+        """Read-only details for ingestion and embedding queue diagnosis."""
+        with cursor() as cur:
+            cur.execute(
+                "SELECT s.space_key,count(*) AS n FROM public.documents d JOIN public.knowledge_sources s ON s.source_id=d.source_id "
+                "WHERE s.provider='confluence' AND d.lifecycle_status='active' AND NOT EXISTS "
+                "(SELECT 1 FROM public.document_chunks c WHERE c.document_id=d.document_id) GROUP BY s.space_key ORDER BY s.space_key"
+            )
+            missing_by_space = cur.fetchall()
+            cur.execute(
+                "SELECT s.space_key,d.title,d.external_doc_id FROM public.documents d JOIN public.knowledge_sources s ON s.source_id=d.source_id "
+                "WHERE s.provider='confluence' AND d.lifecycle_status='active' AND NOT EXISTS "
+                "(SELECT 1 FROM public.document_chunks c WHERE c.document_id=d.document_id) ORDER BY s.space_key,d.title LIMIT 20"
+            )
+            missing_sample = cur.fetchall()
+            cur.execute(
+                "SELECT s.space_key,j.status,count(*) AS n FROM public.embedding_jobs j JOIN public.knowledge_sources s ON s.source_id=j.source_id "
+                "WHERE s.provider='confluence' GROUP BY s.space_key,j.status ORDER BY s.space_key,j.status"
+            )
+            jobs_by_space = cur.fetchall()
+            cur.execute(
+                "SELECT s.space_key,j.external_doc_id,j.attempts,j.last_error FROM public.embedding_jobs j "
+                "JOIN public.knowledge_sources s ON s.source_id=j.source_id WHERE s.provider='confluence' AND j.status='failed' "
+                "ORDER BY j.updated_at DESC LIMIT 20"
+            )
+            failed_jobs = cur.fetchall()
+            cur.execute(
+                "SELECT s.space_key,j.external_doc_id,j.next_attempt_at FROM public.embedding_jobs j "
+                "JOIN public.knowledge_sources s ON s.source_id=j.source_id WHERE s.provider='confluence' AND j.status='pending_embedding' "
+                "ORDER BY j.next_attempt_at NULLS FIRST LIMIT 20"
+            )
+            pending_jobs = cur.fetchall()
+            cur.execute(
+                "SELECT s.space_key,j.external_doc_id,j.status,j.lease_until, "
+                "CASE WHEN j.lease_until>now() THEN 'active' ELSE 'expired' END AS lease_state "
+                "FROM public.embedding_jobs j JOIN public.knowledge_sources s ON s.source_id=j.source_id "
+                "WHERE s.provider='confluence' AND j.lease_until IS NOT NULL ORDER BY j.lease_until DESC LIMIT 20"
+            )
+            leased_jobs = cur.fetchall()
+            cur.execute(
+                "SELECT s.space_key,s.last_synced_at,r.status,r.started_at,r.finished_at FROM public.knowledge_sources s "
+                "LEFT JOIN LATERAL (SELECT status,started_at,finished_at FROM public.sync_runs WHERE source_id=s.source_id "
+                "AND (status='running' OR (status='failed' AND started_at>=now()-interval '24 hours')) "
+                "ORDER BY started_at DESC LIMIT 1) r ON true WHERE s.provider='confluence' "
+                "ORDER BY s.space_key"
+            )
+            sync_issues = cur.fetchall()
+        return {"missing_by_space": missing_by_space, "missing_sample": missing_sample, "jobs_by_space": jobs_by_space,
+                "failed_jobs": failed_jobs, "pending_jobs": pending_jobs, "leased_jobs": leased_jobs, "sync_issues": sync_issues}
+
     def mark_stale_sync_runs(self) -> None:
         """Mark sync rows older than thirty minutes failed."""
         with cursor() as cur:

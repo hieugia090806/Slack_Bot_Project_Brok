@@ -127,6 +127,66 @@ def _reply(client, channel: str, thread_ts: str, text: str, sources: list[dict] 
     client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=text, blocks=build_slack_blocks(text, sources or []))
 
 
+def _format_operational_status(report: dict[str, Any]) -> str:
+    docs, chunks = report["documents"], report["chunks"]
+    lines = [
+        "*BROK status*",
+        f"Confluence sources: {report['source_count']}",
+        f"Documents: {docs['total_documents']} total · {docs['active_documents']} active · {docs['inactive_documents']} inactive",
+        f"Documents with chunks: {docs['documents_with_chunks']} · active without chunks: {docs['active_without_chunks']}",
+        f"Chunks: {chunks['total_chunks']} total · {chunks['embedded_chunks']} with embeddings · {chunks['missing_embeddings']} missing embeddings",
+        "Embedding jobs:",
+    ]
+    lines.extend([f"• {row['status']}: {row['n']}" for row in report["jobs"]] or ["• none"])
+    lines.append("*Spaces*")
+    if report["spaces"]:
+        lines.extend(
+            f"• {row['space_key']}: last successful sync {row['last_synced_at'] or 'never'}; latest run {row['latest_run_status'] or 'none'} ({row['latest_run_started_at'] or 'no run'})"
+            for row in report["spaces"]
+        )
+    else:
+        lines.append("• No configured Confluence sources")
+    return "\n".join(lines)
+
+
+def _format_operational_diagnostics(report: dict[str, Any]) -> str:
+    lines = ["*BROK diagnostics*", "*Active documents without chunks*"]
+    lines.extend([f"• {row['space_key']}: {row['n']} (may indicate incomplete ingestion or removed chunk rows)" for row in report["missing_by_space"]] or ["• none found"])
+    if report["missing_sample"]:
+        lines.append("Sample (title — external ID):")
+        lines.extend(f"• {row['space_key']}: {row['title'] or '(untitled)'} — {row['external_doc_id']}" for row in report["missing_sample"])
+    lines.append("*Embedding jobs by space/status*")
+    lines.extend([f"• {row['space_key']} / {row['status']}: {row['n']}" for row in report["jobs_by_space"]] or ["• none found"])
+    lines.append("*Failed jobs* (may need investigation; failures alone do not establish cause)")
+    lines.extend([f"• {row['space_key']} / {row['external_doc_id']}: attempts {row['attempts']}; error: {(row['last_error'] or 'not recorded')[:250]}" for row in report["failed_jobs"]] or ["• none found"])
+    lines.append("*Pending jobs* (may be awaiting scheduled processing or their retry time)")
+    lines.extend([f"• {row['space_key']} / {row['external_doc_id']}: next attempt {row['next_attempt_at'] or 'not set'}" for row in report["pending_jobs"]] or ["• none found"])
+    lines.append("*Leases* (lease time indicates current DB lease window only)")
+    lines.extend([f"• {row['space_key']} / {row['external_doc_id']}: {row['lease_state']} lease, until {row['lease_until']} ({row['status']})" for row in report["leased_jobs"]] or ["• none found"])
+    lines.append("*Synchronization*")
+    no_success = [row["space_key"] for row in report["sync_issues"] if row["last_synced_at"] is None]
+    lines.append("• No successful sync timestamp: " + (", ".join(no_success) if no_success else "none"))
+    active_or_failed = [row for row in report["sync_issues"] if row["status"]]
+    lines.extend([f"• {row['space_key']}: {row['status']} run started {row['started_at']} (may indicate ongoing or recent sync trouble)" for row in active_or_failed] or ["• No running or failed run in the last 24 hours"])
+    return "\n".join(lines)
+
+
+def _run_operational_command(client, channel: str, thread_ts: str, email: str, command: str) -> None:
+    """Return a read-only operational report to configured administrators."""
+    admins = {item.strip().lower() for item in os.getenv("SYNC_ADMIN_EMAILS", "").split(",") if item.strip()}
+    if not email or email.strip().lower() not in admins:
+        _reply(client, channel, thread_ts, "This operational command is available to configured administrators only.")
+        return
+    try:
+        store = get_vector_store()
+        report = store.operational_status() if command == "status" else store.operational_diagnostics()
+        response = _format_operational_status(report) if command == "status" else _format_operational_diagnostics(report)
+    except Exception as exc:
+        logger.warning("Operational report failed command=%s reason=%s", command, type(exc).__name__)
+        response = "The operational report is temporarily unavailable because the database could not be queried. Please try again later."
+    _reply(client, channel, thread_ts, response)
+
+
 def _run_manual_sync(client, channel: str, thread_ts: str, user_id: str, email: str, command: tuple[str, str | None]) -> None:
     """Authorize and run one manual sync without returning any document content."""
     global _sync_in_progress
@@ -219,6 +279,17 @@ def _submit_query(client, event: dict, query: str, body: dict[str, Any] | None =
         return
     channel = event["channel"]
     thread_ts = event.get("thread_ts") or event["ts"]
+    normalized = re.sub(r"^<@[A-Z0-9]+>\s*", "", query.strip(), flags=re.IGNORECASE).strip().lower()
+    if normalized in {"status", "diagnose"}:
+        def operational_worker() -> None:
+            try:
+                email = _resolve_email(client, user_id)
+            except Exception as exc:
+                logger.warning("Slack identity lookup failed reason=%s", type(exc).__name__)
+                email = ""
+            _run_operational_command(client, channel, thread_ts, email, normalized)
+        answer_pool.submit(operational_worker)
+        return
     command = parse_sync_command(query)
     if command is not None:
         def sync_worker() -> None:
