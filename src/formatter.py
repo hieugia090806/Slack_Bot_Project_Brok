@@ -4,9 +4,20 @@
 from __future__ import annotations
 
 import re
+from typing import Any
 
 _MAX_SECTION_CHARS = 2500
 _MAX_SOURCES = 3
+
+
+def _escape_mrkdwn(text: str) -> str:
+    """Escape characters that have special meaning in Slack mrkdwn text/labels."""
+    return (
+        str(text)
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
 
 
 def _source_badge(source: str) -> str:
@@ -22,25 +33,47 @@ def _source_badge(source: str) -> str:
         elif value.startswith(("https://", "http://")):
             url, label = value, value
         else:
-            return f"📄 {value}"
+            return f"📄 {_escape_mrkdwn(value)}"
     if url.startswith(("https://", "http://")):
-        return f"<{url}|📄 {label}>"
-    return f"📄 {label}"
+        return f"<{url}|📄 {_escape_mrkdwn(label)}>"
+    return f"📄 {_escape_mrkdwn(label)}"
 
 
 def build_slack_blocks(answer: str, sources: list[dict]) -> list[dict]:
     """Create a compact Block Kit card with an answer and citation badges."""
     blocks: list[dict] = [
-        {"type": "section", "text": {"type": "mrkdwn", "text": (answer or "I could not generate an answer.")[:_MAX_SECTION_CHARS]}}
+        {
+            "type": "section",
+            "text": {
+                "type": "mrkdwn",
+                "text": (answer or "I could not generate an answer.")[:_MAX_SECTION_CHARS],
+            },
+        }
     ]
     if sources:
         blocks.append({"type": "header", "text": {"type": "plain_text", "text": "Sources"}})
         for source in sources[:_MAX_SOURCES]:
-            title = str(source.get("title", "Untitled")).replace("<", "&lt;").replace(">", "&gt;")
-            url = str(source.get("url", ""))
-            space = str(source.get("space", "Confluence"))
+            title = _escape_mrkdwn(source.get("title", "Untitled"))
+            url = str(source.get("url", "")).strip()
+            space = _escape_mrkdwn(source.get("space", "Confluence"))
             citation = f"• *Source:* {title} (Space: `{space}`)"
             if url.startswith(("https://", "http://")):
                 citation = f"• *Source:* <{url}|{title}> (Space: `{space}`)"
             blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": citation}})
     return blocks[:50]
+
+
+def build_thread_reply_payload(
+    channel: str,
+    thread_ts: str,
+    answer: str,
+    sources: list[dict] | None = None,
+) -> dict[str, Any]:
+    """Build a chat.postMessage payload anchored to the original thread timestamp."""
+    safe_answer = answer or "I could not generate an answer."
+    return {
+        "channel": channel,
+        "thread_ts": thread_ts,
+        "text": safe_answer,
+        "blocks": build_slack_blocks(safe_answer, sources or []),
+    }
