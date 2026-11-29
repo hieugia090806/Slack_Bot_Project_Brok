@@ -71,12 +71,33 @@ def _format_thread_context(thread_context: list[dict[str, str]] | None) -> str:
 
 
 def _build_retrieval_query(clean_query: str, thread_context: list[dict[str, str]] | None) -> str:
-    """Include recent thread turns during vector search so follow-up references retrieve relevant docs."""
-    turns = _normalized_thread_turns(thread_context)
+    """Keep the current question primary; add user context only for fragments."""
+    query = clean_query.strip()
+    words = re.findall(r"\b[\w'-]+\b", query)
+    contextual_reference = re.search(
+        r"\b(?:our|this|that|they|their)\b|^\s*(?:what|how)\s+about\b",
+        query,
+        re.IGNORECASE,
+    )
+    is_fragment = len(words) <= 3 and not query.endswith(("?", ".", "!"))
+    if not (is_fragment or contextual_reference) or not thread_context:
+        return clean_query
+
+    turns = [(role, text) for role, text in _normalized_thread_turns(thread_context) if role == "User"]
     if not turns:
         return clean_query
-    recent_summary = " | ".join(f"{role}: {content}" for role, content in turns[-4:])
-    return f"{clean_query}\nThread context: {recent_summary}"
+
+    # Include at most two previous user fragments, excluding generic openers.
+    prior = []
+    for _, content in reversed(turns):
+        if content.lower().strip(" .!? ") in {"hi", "hello", "hey"}:
+            continue
+        prior.append(content)
+        if len(prior) == 2:
+            break
+    if not prior:
+        return clean_query
+    return f"{clean_query} {' '.join(reversed(prior))}"
 
 
 def _gemini_answer(
@@ -235,13 +256,14 @@ def answer_question(
             if not matches:
                 answer = NEUTRAL_ANSWER
             else:
-                sources = _citations(matches)
                 try:
                     answer = _gemini_answer(clean, matches, thread_context=thread_context)
                 except Exception:
                     logger.warning("Gemini answer generation unavailable; using authorized extractive fallback", exc_info=True)
                     answer = _local_answer(matches)
                 generated = True
+                if answer != NEUTRAL_ANSWER:
+                    sources = _citations(matches)
     except StoreUnavailableError:
         logger.error("Knowledge database unavailable")
         answer = TEMPORARY_ANSWER
