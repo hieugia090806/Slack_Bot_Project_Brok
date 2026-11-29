@@ -601,11 +601,11 @@ class PostgresVectorStore:
                 "sources AS (SELECT source_id,upper(space_key) AS space_key,last_synced_at,last_page_count,last_complete_listing_at,latest_listing_complete,latest_listing_error FROM public.knowledge_sources WHERE provider='confluence'), "
                 "space_keys AS (SELECT space_key FROM requested UNION SELECT space_key FROM sources), "
                 "space_sources AS (SELECT k.space_key,s.source_id,s.last_synced_at,s.last_page_count,s.last_complete_listing_at,s.latest_listing_complete,s.latest_listing_error FROM space_keys k LEFT JOIN sources s USING(space_key)), "
-                "doc_stats AS (SELECT source_id,count(*) AS documents_stored,count(*) FILTER(WHERE lifecycle_status='active') AS active_documents,count(*) FILTER(WHERE lifecycle_status='archived') AS archived_documents,count(*) FILTER(WHERE EXISTS(SELECT 1 FROM public.document_chunks c WHERE c.document_id=d.document_id)) AS documents_with_chunks FROM public.documents d GROUP BY source_id), "
+                "doc_stats AS (SELECT source_id,count(*) AS documents_stored,count(*) FILTER(WHERE lifecycle_status='active') AS active_documents,count(*) FILTER(WHERE lifecycle_status='archived') AS archived_documents,count(*) FILTER(WHERE EXISTS(SELECT 1 FROM public.document_chunks c WHERE c.document_id=d.document_id)) AS documents_with_chunks,count(*) FILTER(WHERE lifecycle_status='active' AND EXISTS(SELECT 1 FROM public.document_chunks c WHERE c.document_id=d.document_id)) AS active_documents_with_chunks FROM public.documents d GROUP BY source_id), "
                 "chunk_stats AS (SELECT d.source_id,count(c.document_id) AS total_chunks,count(c.document_id) FILTER(WHERE c.embedding IS NOT NULL) AS embedded_chunks FROM public.documents d LEFT JOIN public.document_chunks c ON c.document_id=d.document_id GROUP BY d.source_id), "
                 "embedding_stats AS (SELECT source_id,count(*) FILTER(WHERE status IN ('pending_embedding','partial','embedding')) AS pending_embeddings,count(*) FILTER(WHERE status='failed') AS failed_embeddings FROM public.embedding_jobs GROUP BY source_id) "
                 "SELECT ss.space_key,ss.last_synced_at,ss.last_page_count,ss.last_complete_listing_at,ss.latest_listing_complete,ss.latest_listing_error,"
-                "COALESCE(ds.documents_stored,0) AS documents_stored,COALESCE(ds.active_documents,0) AS active_documents,COALESCE(ds.archived_documents,0) AS archived_documents,COALESCE(ds.documents_with_chunks,0) AS documents_with_chunks,"
+                "COALESCE(ds.documents_stored,0) AS documents_stored,COALESCE(ds.active_documents,0) AS active_documents,COALESCE(ds.archived_documents,0) AS archived_documents,COALESCE(ds.documents_with_chunks,0) AS documents_with_chunks,COALESCE(ds.active_documents_with_chunks,0) AS active_documents_with_chunks,"
                 "COALESCE(cs.total_chunks,0) AS total_chunks,COALESCE(cs.embedded_chunks,0) AS embedded_chunks,COALESCE(es.pending_embeddings,0) AS pending_embeddings,COALESCE(es.failed_embeddings,0) AS failed_embeddings,"
                 "r.status AS latest_run_status,r.started_at AS latest_run_started_at,job.sync_job_id,job.status AS current_job_status,job.stage AS current_job_stage,job.progress AS current_job_progress,job.next_attempt_at "
                 "FROM space_sources ss LEFT JOIN doc_stats ds USING(source_id) LEFT JOIN chunk_stats cs USING(source_id) LEFT JOIN embedding_stats es USING(source_id) "
@@ -630,6 +630,7 @@ class PostgresVectorStore:
         return {
             "documents": documents, "chunks": chunks, "source_count": sources["n"], "jobs": jobs, "spaces": spaces,
             "space_stats": space_stats, "sync_job_counts": sync_job_counts, "sync_worker": sync_worker, "sync_jobs": sync_jobs,
+            "configured_spaces": requested_spaces or [],
         }
 
     def operational_diagnostics(self) -> dict[str, Any]:

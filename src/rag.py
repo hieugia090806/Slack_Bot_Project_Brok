@@ -290,7 +290,7 @@ def answer_question(
             search_query = _build_retrieval_query(clean, thread_context)
             store = get_vector_store()
             search_query = _add_source_guidance(search_query, context.allowed_spaces, store)
-            fetch_count = int(os.getenv("RAG_FETCH_K", "21"))
+            fetch_count = int(os.getenv("RAG_FETCH_K", "50"))
             raw = store.search(search_query, top_k=fetch_count, allowed_spaces=context.allowed_spaces)
             retrieved = len(raw)
             matches = service.filter_chunks(context, raw)[:int(os.getenv("RAG_TOP_K", "7"))]

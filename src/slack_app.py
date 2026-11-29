@@ -346,6 +346,129 @@ def _format_operational_diagnostics(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _format_status_report(report: dict[str, Any]) -> str:
+    """Render a compact comparison using only the status query's stored data."""
+    def timestamp(value) -> str:
+        if value is None:
+            return "Not recorded"
+        try:
+            return value.isoformat(sep=" ", timespec="seconds")
+        except (AttributeError, TypeError):
+            return str(value)
+
+    spaces = report.get("space_stats", [])
+    configured = [str(key).upper() for key in report.get("configured_spaces", [])]
+    rows_by_key = {str(row.get("space_key", "")).upper(): row for row in spaces}
+    configured_rows = [(key, rows_by_key.get(key)) for key in configured]
+    verified_counts = [
+        int(row["last_page_count"])
+        for _, row in configured_rows
+        if row and row.get("latest_listing_complete") is True and row.get("last_page_count") is not None
+    ]
+    verified_spaces = len(verified_counts)
+    if configured and verified_spaces == len(configured):
+        page_total_text = f"{sum(verified_counts):,} across {verified_spaces}/{len(configured)} spaces verified"
+    elif verified_counts:
+        page_total_text = f"{sum(verified_counts):,} across {verified_spaces}/{len(configured)} spaces verified; others are stale or unverified"
+    else:
+        page_total_text = "Not verified"
+    listing_times = [
+        row.get("last_complete_listing_at")
+        for _, row in configured_rows
+        if row and row.get("last_complete_listing_at") is not None
+    ]
+    latest_listing = max(listing_times) if listing_times else None
+
+    documents = report.get("documents", {})
+    chunks = report.get("chunks", {})
+    total_documents = int(documents.get("total_documents", 0))
+    active_documents = int(documents.get("active_documents", 0))
+    inactive_documents = int(documents.get("inactive_documents", max(0, total_documents - active_documents)))
+    active_with_chunks = max(0, active_documents - int(documents.get("active_without_chunks", 0)))
+    jobs = {row["status"]: int(row["n"]) for row in report.get("jobs", [])}
+    pending_embeddings = sum(jobs.get(status, 0) for status in ("pending_embedding", "partial", "embedding"))
+    failed_embeddings = jobs.get("failed", 0)
+
+    lines = [
+        "*BROK — Knowledge Base*",
+        "",
+        "*Confluence*",
+        f"• Configured spaces: {len(configured)} ({', '.join(configured) if configured else 'none'})",
+        f"• Discoverable pages: {page_total_text}",
+        f"• Most recent complete listing: {timestamp(latest_listing)}",
+        "",
+        "*Supabase*",
+        f"• Documents: {total_documents:,} total ({active_documents:,} active, {inactive_documents:,} inactive)",
+        f"• Documents with chunks: {int(documents.get('documents_with_chunks', 0)):,} total · active indexed {active_with_chunks:,}/{active_documents:,} · active without chunks {int(documents.get('active_without_chunks', 0)):,}",
+        f"• Chunks: {int(chunks.get('total_chunks', 0)):,} total ({int(chunks.get('embedded_chunks', 0)):,} embedded, {int(chunks.get('missing_embeddings', 0)):,} missing embeddings)",
+        f"• Embedding jobs: {pending_embeddings:,} pending · {failed_embeddings:,} failed",
+        "",
+        "*Space comparison*",
+    ]
+
+    for space_key in configured:
+        row = rows_by_key.get(space_key)
+        if row is None:
+            lines.extend([f"*{space_key}*", "• Confluence: Not verified", "• Supabase: 0 documents", "• Indexed: Not available", "• Last listing: Not recorded · Last sync: Not recorded", ""])
+            continue
+
+        page_count = row.get("last_page_count")
+        if row.get("latest_listing_complete") is False:
+            confluence_text = f"Incomplete listing — last verified count: {int(page_count):,}" if page_count is not None else "Incomplete listing — no verified count"
+        elif row.get("latest_listing_complete") is True and page_count is not None:
+            confluence_text = f"{int(page_count):,} pages"
+        else:
+            confluence_text = "Not verified"
+
+        docs_total = int(row.get("documents_stored", 0))
+        docs_active = int(row.get("active_documents", 0))
+        docs_inactive = max(0, docs_total - docs_active)
+        indexed_active = int(row.get("active_documents_with_chunks", 0))
+        total_chunks = int(row.get("total_chunks", 0))
+        embedded_chunks = int(row.get("embedded_chunks", 0))
+        lines.extend([
+            f"*{space_key}*",
+            f"• Confluence: {confluence_text}",
+            f"• Supabase: {docs_total:,} docs ({docs_active:,} active, {docs_inactive:,} inactive)",
+            f"• Indexed: {indexed_active:,}/{docs_active:,} active docs · {total_chunks:,} chunks · {embedded_chunks:,} embedded",
+            f"• Last listing: {timestamp(row.get('last_complete_listing_at'))} · Last sync: {timestamp(row.get('last_synced_at'))}",
+        ])
+        if row.get("latest_listing_complete") is True and page_count is not None:
+            delta = int(page_count) - docs_active
+            lines.append(f"• Page/document count delta: {delta:+,} (pages vs active docs)")
+        lines.append("")
+
+    sync_counts = {row["status"]: int(row["n"]) for row in report.get("sync_job_counts", [])}
+    worker_status = (report.get("sync_worker") or {}).get("status") or "Stopped"
+    if worker_status not in {"Running", "Idle", "Stopped"}:
+        worker_status = str(worker_status).title()
+    last_sync = max(
+        (row.get("last_synced_at") for row in report.get("spaces", []) if row.get("last_synced_at")),
+        default=None,
+    )
+    lines.extend([
+        "*Sync worker*",
+        f"• Worker: {worker_status}",
+        f"• Active: {sync_counts.get('running', 0)} · Queued: {sync_counts.get('queued', 0)} · Paused: {sync_counts.get('paused', 0)} · Failed: {sync_counts.get('failed', 0)}",
+        f"• Last successful sync: {timestamp(last_sync)}",
+    ])
+    relevant_jobs = [job for job in report.get("sync_jobs", []) if job.get("status") in {"running", "queued", "paused"}]
+    if relevant_jobs:
+        lines.extend(["", "*Current jobs*"])
+        for job in relevant_jobs[:3]:
+            spaces_text = ", ".join(job.get("requested_spaces") or []) or "Spaces pending"
+            progress = job.get("progress") or {}
+            current_space = progress.get("current_space")
+            label = f"{current_space} · " if current_space and spaces_text != current_space else ""
+            line = f"• {label}{spaces_text} — {job.get('status')} · {job.get('stage') or job.get('status')}"
+            if job.get("status") == "paused" and job.get("next_attempt_at"):
+                line += f" · retry {timestamp(job['next_attempt_at'])}"
+            lines.append(line)
+        if len(relevant_jobs) > 3:
+            lines.append(f"• And {len(relevant_jobs) - 3} more jobs")
+    return "\n".join(lines).rstrip()
+
+
 def _run_operational_command(client, channel: str, thread_ts: str, email: str, command: str) -> None:
     """Return a read-only operational report to configured administrators."""
     admins = {item.strip().lower() for item in os.getenv("SYNC_ADMIN_EMAILS", "").split(",") if item.strip()}
@@ -355,7 +478,7 @@ def _run_operational_command(client, channel: str, thread_ts: str, email: str, c
     try:
         store = get_vector_store()
         report = store.operational_status(get_target_spaces()) if command == "status" else store.operational_diagnostics()
-        response = _format_operational_status(report) if command == "status" else _format_operational_diagnostics(report)
+        response = _format_status_report(report) if command == "status" else _format_operational_diagnostics(report)
     except Exception as exc:
         logger.warning("Operational report failed command=%s reason=%s", command, type(exc).__name__)
         response = "The operational report is temporarily unavailable because the database could not be queried. Please try again later."
@@ -414,7 +537,7 @@ def _run_manual_sync(client, channel: str, thread_ts: str, user_id: str, email: 
             _reply(client, channel, thread_ts, f"A sync for {', '.join(spaces)} is already {job['status']} (job `{job_id}`).")
             return
         logger.info("Manual sync job created job_id=%s spaces=%s", job_id, spaces)
-        response = _reply(client, channel, thread_ts, f"*BROK Sync — {', '.join(spaces)}*\nStage: Queued\nStatus: Waiting for the sync worker\nJob: `{job_id}`")
+        response = _reply(client, channel, thread_ts, f"*BROK Sync — {', '.join(spaces)}*\nStage: Queued\nCurrent space: Waiting for worker\nStatus: Waiting for the sync worker\nJob: `{job_id}`")
         message_ts = response.get("ts") if isinstance(response, dict) else None
         if message_ts:
             try:

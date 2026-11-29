@@ -30,9 +30,16 @@ def _progress_text(job: dict, progress: dict, status: str, stage: str, retry_at=
     checked = totals["pages_processed"]
     current_space = progress.get("current_space")
     current_state = spaces.get(current_space, {}) if current_space else {}
+    if current_space:
+        current_space_text = current_space
+    elif status.lower() == "queued":
+        current_space_text = "Waiting for worker"
+    else:
+        current_space_text = "No space active"
     lines = [
         f"*BROK Sync — {requested}*",
         f"Stage: {stage}",
+        f"Current space: {current_space_text}",
         f"Confluence pages discovered: {totals['pages_discovered']}",
         f"Pages checked: {checked} / {totals['pages_discovered']}",
         f"New: {totals['new']} | Changed: {totals['changed']} | Unchanged: {totals['unchanged']} | Archived: {totals['archived']}",
@@ -128,10 +135,11 @@ def run_sync_job_worker(stop_event: threading.Event, slack_client=None) -> None:
         )
         heartbeat.start()
         last_slack_update = 0.0
+        last_published_space = progress.get("current_space")
         _publish_progress(store, slack_client, job, progress, "Running", "Starting")
 
         def checkpoint(space_key: str, state: dict, stage: str) -> None:
-            nonlocal last_slack_update
+            nonlocal last_slack_update, last_published_space
             if lease_lost.is_set():
                 raise SyncPauseRequested("sync job lease ownership lost", datetime.now(timezone.utc) + timedelta(seconds=120))
             progress["spaces"][space_key] = state
@@ -141,9 +149,11 @@ def run_sync_job_worker(stop_event: threading.Event, slack_client=None) -> None:
                 lease_lost.set()
                 raise SyncPauseRequested("sync job lease ownership lost", datetime.now(timezone.utc) + timedelta(seconds=120))
             now = time.monotonic()
-            if now - last_slack_update >= progress_interval:
+            space_changed = space_key != last_published_space
+            if space_changed or now - last_slack_update >= progress_interval:
                 _publish_progress(store, slack_client, job, progress, "Running", stage)
                 last_slack_update = now
+                last_published_space = space_key
 
         sync_context = {"job_id": job_id, "progress": progress, "checkpoint": checkpoint}
         try:
