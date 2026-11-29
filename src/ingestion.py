@@ -581,10 +581,13 @@ def sync_space(space_key: str, trigger: str = "manual", full: bool = False, *, s
     """Synchronize one space under the shared process and database run guard."""
     store = store or get_vector_store()
     if not _SYNC_LOCK.acquire(blocking=False):
+        logger.warning("Sync skipped by ingestion process lock space=%s", space_key)
         return SyncResult(spaces=[space_key], skipped=True, skip_reason="sync already running", status="skipped")
     begin_embedding_recovery_window()
     try:
-        if store.find_recent_running_run(30):
+        recent = store.find_recent_running_run(30)
+        if recent:
+            logger.warning("Sync skipped by recent database run space=%s run_id=%s", space_key, recent)
             return SyncResult(spaces=[space_key], skipped=True, skip_reason="sync already running", status="skipped")
         if dry_run:
             return _sync_space_dry_run(space_key, store=store, client=client or ConfluenceClient(), full=full)
@@ -600,6 +603,7 @@ def sync_all(trigger: str = "scheduled", full: bool = False, *, store=None, clie
     aggregate = SyncResult()
     store = store or get_vector_store()
     if not _SYNC_LOCK.acquire(blocking=False):
+        logger.warning("Sync skipped by ingestion process lock trigger=%s", trigger)
         aggregate.skipped = True
         aggregate.skip_reason = "sync already running"
         aggregate.status = "skipped"
@@ -608,6 +612,7 @@ def sync_all(trigger: str = "scheduled", full: bool = False, *, store=None, clie
     try:
         recent = store.find_recent_running_run(30)
         if recent:
+            logger.warning("Sync skipped by recent database run trigger=%s run_id=%s", trigger, recent)
             aggregate.skipped = True
             aggregate.skip_reason = "sync already running"
             aggregate.status = "skipped"
@@ -646,10 +651,13 @@ def sync_page(page_id_or_url: str, trigger: str = "page", full: bool = False, *,
         space_key = client.get_page_space_key(page_id)
     store = store or get_vector_store()
     if not _SYNC_LOCK.acquire(blocking=False):
+        logger.warning("Page sync skipped by ingestion process lock space=%s", space_key)
         return SyncResult(spaces=[space_key], skipped=True, skip_reason="sync already running", status="skipped")
     begin_embedding_recovery_window()
     try:
-        if store.find_recent_running_run(30):
+        recent = store.find_recent_running_run(30)
+        if recent:
+            logger.warning("Page sync skipped by recent database run space=%s run_id=%s", space_key, recent)
             return SyncResult(spaces=[space_key], skipped=True, skip_reason="sync already running", status="skipped")
         return _sync_space_impl(space_key, trigger, full, store=store, client=client, only_page_id=page_id)
     finally:

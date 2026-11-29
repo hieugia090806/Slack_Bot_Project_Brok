@@ -349,12 +349,15 @@ def _run_manual_sync(client, channel: str, thread_ts: str, user_id: str, email: 
         return
     with _sync_lock:
         if _sync_in_progress:
+            logger.warning("Manual sync blocked by Slack process lock mode=%s user_id=%s", mode, user_id)
             _reply(client, channel, thread_ts, "A Confluence sync is already in progress.")
             return
         _sync_in_progress = True
     try:
         store = get_vector_store()
-        if store.find_recent_running_run(30):
+        recent_run_id = store.find_recent_running_run(30)
+        if recent_run_id:
+            logger.warning("Manual sync blocked by recent database run run_id=%s mode=%s", recent_run_id, mode)
             _reply(client, channel, thread_ts, "A Confluence sync is already in progress.")
             return
         if not _claim_cooldown(user_id, mode):
@@ -367,6 +370,8 @@ def _run_manual_sync(client, channel: str, thread_ts: str, user_id: str, email: 
             result = sync_page(value or "", trigger="page")
         else:
             result = sync_all(trigger="manual", full=mode == "full")
+        if result.skipped:
+            logger.warning("Manual sync blocked by ingestion guard reason=%s mode=%s", result.skip_reason, mode)
         _reply(client, channel, thread_ts, result.summary)
     except Exception as exc:
         logger.warning("Manual sync failed reason=%s", type(exc).__name__)
@@ -484,6 +489,9 @@ def _handle_message_event(message: dict[str, Any], client, body: dict[str, Any] 
 def maybe_schedule_lazy_sync() -> None:
     """Schedule stale DB-backed incremental sync without blocking Slack delivery."""
     global _sync_in_progress
+    if os.getenv("ENABLE_AUTOMATIC_SYNC", "false").strip().lower() != "true":
+        logger.info("Automatic sync disabled; skipped lazy scheduled sync")
+        return
     try:
         store = get_vector_store()
         sources = [row for row in store.list_sources() if row.get("provider") == "confluence"]
@@ -531,6 +539,9 @@ def maybe_schedule_lazy_sync() -> None:
 def schedule_startup_sync():
     """Schedule initial incremental sync on the background worker pool."""
     global _sync_in_progress
+    if os.getenv("ENABLE_AUTOMATIC_SYNC", "false").strip().lower() != "true":
+        logger.info("Automatic sync disabled; skipped startup sync")
+        return None
     with _sync_lock:
         if _sync_in_progress:
             return None
