@@ -412,14 +412,17 @@ class PermissionService:
             else:
                 stale.append(space)
         cloud_checker = isinstance(self.checker, ConfluenceCloudChecker)
-        if not stale:
-            context.decision_path = "cache" if cached_rows else "none"
-            return context
 
+        # Space grants are cached independently from the Atlassian identity
+        # needed for page-level checks on restricted or unknown pages.
         if cloud_checker:
             context.strategy_results = lookup_outcomes(self.checker, normalized)
             found = next((item for item in context.strategy_results if item.status == "found" and item.account_id), None)
             context.account_id = found.account_id if found else None
+
+        if not stale:
+            context.decision_path = "cache" if cached_rows else "none"
+            return context
 
         # Custom injected checkers retain their historical email-based protocol;
         # the concrete Confluence adapter requires a resolved Atlassian account ID.
