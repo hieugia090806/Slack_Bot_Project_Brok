@@ -196,6 +196,11 @@ class ConfluenceCloudChecker:
                 headers={"Accept": "application/json"},
             )
         except requests.RequestException as exc:
+            exception_class = re.sub(r"[^A-Za-z0-9_]", "", type(exc).__name__)[:64] or "RequestException"
+            logger.warning(
+                "Confluence permission transport failure event=page_permission_check endpoint=/rest/api/content/{page_id}/permission/check exception=%s category=transport_error",
+                exception_class,
+            )
             raise PermissionCheckError("transport_error") from exc
         if response.status_code in (401, 403):
             reason = "authentication_failed" if response.status_code == 401 else "authorization_failed"
