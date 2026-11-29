@@ -21,9 +21,34 @@ GEMINI_CHAT_MODELS = [
 ]
 NEUTRAL_ANSWER = "I couldn't find anything relevant that you have access to."
 TEMPORARY_ANSWER = "The knowledge base is temporarily unavailable. Please try again later."
+_DIAGNOSTIC_PAGE_ID = "12976140"
 GREETING = re.compile(r"^(?:hi|hello|good morning|good afternoon|good evening)(?: brok)?[.! ]*$", re.IGNORECASE)
 _MAX_THREAD_TURNS = 6
 _MAX_THREAD_TURN_CHARS = 500
+
+
+def _chunk_page_id(chunk: dict[str, Any]) -> str:
+    metadata = chunk.get("metadata", {})
+    return str(metadata.get("page_id") or "") if isinstance(metadata, dict) else ""
+
+
+def _log_retrieval_candidates(stage: str, chunks: list[dict[str, Any]]) -> None:
+    """Log retrieval identifiers and scores without query or document content."""
+    candidates = []
+    for chunk in chunks:
+        metadata = chunk.get("metadata", {})
+        metadata = metadata if isinstance(metadata, dict) else {}
+        candidates.append({
+            "page_id": str(metadata.get("page_id") or ""),
+            "space_key": str(metadata.get("space_key") or ""),
+            "document_id": str(metadata.get("document_id") or ""),
+            "score": chunk.get("score"),
+        })
+    target_present = any(_chunk_page_id(chunk) == _DIAGNOSTIC_PAGE_ID for chunk in chunks)
+    logger.info(
+        "RAG retrieval stage=%s candidate_count=%d target_page_id=%s target_present=%s candidates=%s",
+        stage, len(candidates), _DIAGNOSTIC_PAGE_ID, target_present, candidates,
+    )
 
 
 def retrieve(query: str, top_k: int = 7, user_email: str = "") -> list[dict[str, Any]]:
@@ -281,6 +306,10 @@ def answer_question(
     try:
         service = get_permission_service()
         context: PermissionContext = service.resolve_request_context(email)
+        logger.info(
+            "RAG permission resolution decision_path=%s allowed_spaces=%s account_id_resolved=%s",
+            context.decision_path, sorted(context.allowed_spaces), bool(context.account_id),
+        )
         access = bool(context.allowed_spaces)
         if not access:
             answer = NEUTRAL_ANSWER
@@ -293,7 +322,19 @@ def answer_question(
             fetch_count = int(os.getenv("RAG_FETCH_K", "50"))
             raw = store.search(search_query, top_k=fetch_count, allowed_spaces=context.allowed_spaces)
             retrieved = len(raw)
-            matches = service.filter_chunks(context, raw)[:int(os.getenv("RAG_TOP_K", "7"))]
+            logger.info("RAG raw hybrid search path=%s", getattr(store, "last_search_path", "unknown"))
+            _log_retrieval_candidates("raw_search", raw)
+            permitted = service.filter_chunks(context, raw)
+            final_top_k = int(os.getenv("RAG_TOP_K", "7"))
+            matches = permitted[:final_top_k]
+            target_permitted = any(_chunk_page_id(item) == _DIAGNOSTIC_PAGE_ID for item in permitted)
+            target_selected = any(_chunk_page_id(item) == _DIAGNOSTIC_PAGE_ID for item in matches)
+            logger.info(
+                "RAG final selection permitted_count=%d selected_count=%d top_k=%d target_page_id=%s permitted=%s selected=%s excluded_by_top_k=%s",
+                len(permitted), len(matches), final_top_k, _DIAGNOSTIC_PAGE_ID,
+                target_permitted, target_selected, target_permitted and not target_selected,
+            )
+            _log_retrieval_candidates("final_context", matches)
             if not matches:
                 answer = NEUTRAL_ANSWER
             else:

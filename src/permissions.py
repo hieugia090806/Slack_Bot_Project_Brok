@@ -544,10 +544,28 @@ class PermissionService:
             mode = "restricted_only"
         candidates_by_page: dict[str, list[dict]] = {}
         output: list[dict] = []
+        removed: list[dict[str, object]] = []
+
+        def record_removed(chunk: dict, reason: str, restriction_state: str | None = None) -> None:
+            metadata = chunk.get("metadata", {})
+            metadata = metadata if isinstance(metadata, dict) else {}
+            if restriction_state is None:
+                restriction_state = metadata.get("restriction_state")
+                if restriction_state is None:
+                    restriction_state = "restricted" if metadata.get("has_restrictions") is True else "unrestricted" if metadata.get("has_restrictions") is False else "unknown"
+            removed.append({
+                "page_id": str(metadata.get("page_id") or ""),
+                "space_key": str(metadata.get("space_key") or ""),
+                "restriction_state": restriction_state,
+                "has_restrictions": metadata.get("has_restrictions"),
+                "reason": reason,
+            })
+
         for chunk in chunks:
             metadata = chunk.get("metadata", {})
             space = metadata.get("space_key")
             if space not in allowed_spaces:
+                record_removed(chunk, "space_not_allowed")
                 continue
             restriction_state = metadata.get("restriction_state")
             if restriction_state is None:
@@ -556,10 +574,14 @@ class PermissionService:
             if context.decision_path == "static_env":
                 if known_unrestricted:
                     output.append(chunk)
+                else:
+                    record_removed(chunk, "static_env_requires_known_unrestricted", restriction_state)
                 continue
             if mode == "off":
                 if known_unrestricted:
                     output.append(chunk)
+                else:
+                    record_removed(chunk, "page_check_mode_off_requires_known_unrestricted", restriction_state)
                 continue
             should_check = mode == "all_candidates" or (mode == "restricted_only" and not known_unrestricted)
             if not should_check:
@@ -567,16 +589,19 @@ class PermissionService:
                 continue
             page_id = str(metadata.get("page_id") or "")
             if not page_id:
+                record_removed(chunk, "missing_page_id", restriction_state)
                 continue
             candidates_by_page.setdefault(page_id, []).append(chunk)
 
         to_check = []
         decisions: dict[str, bool] = {}
+        decision_reasons: dict[str, str] = {}
         for page_id in candidates_by_page:
             cached = self._get_page_cached(context.email, page_id)
             if cached is None:
                 if isinstance(self.checker, ConfluenceCloudChecker) and not context.account_id:
                     decisions[page_id] = False
+                    decision_reasons[page_id] = "account_id_unresolved"
                     context.stats["denials"] += 1
                 else:
                     to_check.append(page_id)
@@ -584,6 +609,7 @@ class PermissionService:
             else:
                 context.stats["page_cache_hits"] += 1
                 decisions[page_id] = cached
+                decision_reasons[page_id] = "page_permission_cache_allow" if cached else "page_permission_cache_deny"
         def check_page(page_id: str) -> tuple[str, bool | None, str | None]:
             try:
                 identity = context.account_id if isinstance(self.checker, ConfluenceCloudChecker) else context.email
@@ -602,15 +628,35 @@ class PermissionService:
                     page_id, allowed, error = future.result()
                     if allowed is not None:
                         decisions[page_id] = allowed
+                        decision_reasons[page_id] = "live_page_permission_allow" if allowed else "live_page_permission_deny"
                         self._cache_page(context.email, page_id, allowed)
                     else:
                         context.stats["errors"] += 1
+                        decision_reasons[page_id] = f"page_permission_check_error:{error or 'unknown'}"
                         logger.warning("Page permission denied reason=check_error code=%s", error or "timeout")
             except TimeoutError:
                 context.stats["errors"] += len(to_check)
+                for page_id in to_check:
+                    if page_id not in decisions:
+                        decision_reasons[page_id] = "page_permission_check_timeout"
         for page_id, page_chunks in candidates_by_page.items():
             if decisions.get(page_id, False):
                 output.extend(page_chunks)
+            else:
+                reason = decision_reasons.get(page_id, "page_permission_denied_or_unresolved")
+                for chunk in page_chunks:
+                    metadata = chunk.get("metadata", {})
+                    metadata = metadata if isinstance(metadata, dict) else {}
+                    restriction_state = metadata.get("restriction_state")
+                    if restriction_state is None:
+                        restriction_state = "restricted" if metadata.get("has_restrictions") is True else "unrestricted" if metadata.get("has_restrictions") is False else "unknown"
+                    record_removed(chunk, reason, restriction_state)
+        target_removed = [item for item in removed if item["page_id"] == "12976140"]
+        logger.info(
+            "Permission filter diagnostics before=%d after=%d removed_count=%d removed=%s target_page_id=12976140 target_removed=%s target_reasons=%s",
+            len(chunks), len(output), len(removed), removed, bool(target_removed),
+            sorted({str(item["reason"]) for item in target_removed}),
+        )
         return output
 
     def get_user_permission_summary(self, email: str) -> dict[str, object]:
