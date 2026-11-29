@@ -194,14 +194,34 @@ def _claim_event(event: dict[str, Any], body: dict[str, Any] | None) -> bool:
     """Atomically claim an event before dispatching work to a background thread."""
     envelope = body or {}
     event_id = envelope.get("event_id") or event.get("event_id")
+    team_id = envelope.get("team_id") or event.get("team") or ""
     # Event IDs are stable across Slack delivery retries. Use message identity as
     # a fallback for envelopes without event_id (including direct unit callers).
-    key = str(event_id or ":".join((
+    message_key = ":".join((
         str(event.get("channel", "")),
         str(event.get("ts", "")),
         str(event.get("thread_ts", "")),
         str(event.get("user", "")),
-    )))
+    ))
+    key = f"{team_id}:{event_id}" if event_id else message_key
+    from src.db import cursor
+
+    try:
+        with cursor(statement_timeout=1500) as cur:
+            cur.execute(
+                "INSERT INTO public.slack_event_receipts(event_key) VALUES(%s) "
+                "ON CONFLICT(event_key) DO NOTHING RETURNING event_key",
+                (key,),
+            )
+            claimed = cur.fetchone() is not None
+    except Exception:
+        # Fail closed: processing without a durable claim can produce a duplicate
+        # response if another Render process receives the same event.
+        logger.error("Could not persist Slack event claim; event skipped", exc_info=True)
+        return False
+    if not claimed:
+        logger.info("Skipped duplicate Slack event")
+        return False
     now = time.monotonic()
     with _dedupe_lock:
         # Prune expired claims and cap memory for long-running processes.
