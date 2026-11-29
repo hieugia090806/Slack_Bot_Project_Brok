@@ -34,6 +34,7 @@ class ConfluenceClient:
         self.auth = HTTPBasicAuth(self.username, self.token)
         self.timeout = (5, 20)
         self.max_attempts = 4
+        self.last_listing_error: str | None = None
 
     def _request(self, method: str, path_or_url: str, **kwargs: Any) -> requests.Response:
         """Issue a request with retries for throttling and transient server errors."""
@@ -73,14 +74,40 @@ class ConfluenceClient:
         """Return all pages for one status and whether cursor pagination completed."""
         if status not in {"current", "archived"}:
             raise ValueError("status must be current or archived")
+        self.last_listing_error = None
         url = self.base_url + "/api/v2/pages"
         params: dict[str, Any] | None = {"space-id": space_id, "status": status, "limit": 100}
         pages: list[dict[str, Any]] = []
+        seen_urls: set[str] = set()
+        try:
+            max_pages = max(1, int(os.getenv("CONFLUENCE_MAX_LISTING_PAGES", "5000")))
+            deadline_seconds = max(1.0, float(os.getenv("CONFLUENCE_LISTING_DEADLINE_SECONDS", "600")))
+        except ValueError:
+            self.last_listing_error = "invalid_listing_limit_configuration"
+            return pages, False
+        deadline = time.monotonic() + deadline_seconds
+
+        def incomplete(reason: str) -> tuple[list[dict[str, Any]], bool]:
+            self.last_listing_error = reason
+            logger.warning("Confluence page listing incomplete status=%s reason=%s pages=%d", status, reason, len(pages))
+            return pages, False
+
         try:
             while url:
+                if time.monotonic() >= deadline:
+                    return incomplete("listing_deadline_exceeded")
+                if len(pages) >= max_pages:
+                    return incomplete("maximum_page_count_exceeded")
+                if url in seen_urls:
+                    return incomplete("repeated_pagination_url")
+                seen_urls.add(url)
                 response = self._request("GET", url, params=params)
+                if time.monotonic() >= deadline:
+                    return incomplete("listing_deadline_exceeded")
                 data = response.json()
                 for item in data.get("results", []):
+                    if len(pages) >= max_pages:
+                        return incomplete("maximum_page_count_exceeded")
                     version = item.get("version") or {}
                     pages.append({
                         "id": str(item.get("id", "")), "title": item.get("title") or "Untitled",
@@ -90,8 +117,11 @@ class ConfluenceClient:
                 next_url = data.get("_links", {}).get("next")
                 url = urljoin(self.base_url + "/", next_url) if next_url else ""
                 params = None
-        except (ConfluenceRequestError, ValueError, KeyError):
-            return pages, False
+        except (ConfluenceRequestError, ValueError, KeyError) as exc:
+            reason = str(exc) or type(exc).__name__
+            if isinstance(exc, ConfluenceRequestError) and exc.status_code is not None:
+                reason = f"{reason} (HTTP {exc.status_code})"
+            return incomplete(reason)
         return pages, True
 
     def get_page_space_key(self, page_id: str) -> str:

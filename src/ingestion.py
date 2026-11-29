@@ -414,19 +414,32 @@ def _sync_space_impl(space_key: str, trigger: str = "manual", full: bool = False
     store = store or get_vector_store()
     client = client or ConfluenceClient()
     base_url = os.getenv("CONFLUENCE_URL", "").rstrip("/")
-    source_id = None if dry_run else store.upsert_source("confluence", space_key, base_url)
-    run_id = None if dry_run else store.start_sync_run(source_id, trigger)
+    source_id = None
+    run_id = None
     # Keep failure as the exception/abort status; successful paths assign their
     # final status below.  A pending state lets normal processing reach that
     # assignment without masking the embedding-failure abort path.
-    run_status = "running"
-    logger.info("Sync started space=%s trigger=%s dry_run=%s", space_key, trigger, dry_run)
+    run_status = "failed"
     try:
+        if not dry_run:
+            source_id = store.upsert_source("confluence", space_key, base_url)
+            run_id = store.start_sync_run(source_id, trigger)
+        run_status = "running"
+        logger.info("Sync started space=%s trigger=%s dry_run=%s", space_key, trigger, dry_run)
         space_id = client.get_space_id(space_key)
         listing_started = time.monotonic()
         logger.info("Confluence page listing started space=%s", space_key)
         current, current_complete = client.list_pages(space_id, "current")
+        current_listing_error = getattr(client, "last_listing_error", None)
         archived, archived_complete = client.list_pages(space_id, "archived")
+        archived_listing_error = getattr(client, "last_listing_error", None)
+        if not current_complete or not archived_complete:
+            reasons = [reason for reason in (current_listing_error, archived_listing_error) if reason]
+            error = "; ".join(reasons) or "current or archived page listing was incomplete"
+            result.errors += 1
+            run_status = "failed"
+            logger.error("Sync stopped before document processing space=%s reason=%s", space_key, error)
+            return result
         if only_page_id is not None:
             current = [page for page in current if str(page.get("id")) == only_page_id]
             archived = [page for page in archived if str(page.get("id")) == only_page_id]
@@ -547,7 +560,7 @@ def _sync_space_impl(space_key: str, trigger: str = "manual", full: bool = False
         result.errors += 1
         run_status = "failed"
         logger.warning("Space sync failed space_key=%s reason=%s", space_key, type(exc).__name__)
-        return result
+        raise
     finally:
         result.duration = time.monotonic() - started
         result.status = run_status
@@ -555,7 +568,7 @@ def _sync_space_impl(space_key: str, trigger: str = "manual", full: bool = False
             if run_id is not None:
                 store.finish_sync_run(run_id, run_status, result.pages_checked, result.new + result.changed, result.deleted + result.archived, result.chunks_upserted)
         except Exception:
-            logger.warning("Could not finish sync run for space=%s", space_key, exc_info=True)
+            logger.exception("Could not finish sync run sync_run_id=%s space=%s", run_id, space_key)
         logger.info("Sync restrictions space=%s restricted=%d unrestricted=%d unknown=%d", space_key, result.restricted, result.unrestricted, result.unknown)
         logger.info(
             "Sync finished space=%s status=%s pages_checked=%d new=%d changed=%d unchanged=%d chunks_upserted=%d errors=%d elapsed_seconds=%.2f",
