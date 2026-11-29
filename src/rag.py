@@ -31,7 +31,10 @@ def retrieve(query: str, top_k: int = 7, user_email: str = "") -> list[dict[str,
     context = get_permission_service().resolve_request_context(user_email)
     if not context.allowed_spaces:
         return []
-    matches = get_vector_store().search(sanitize_and_mask(query), top_k, context.allowed_spaces)
+    store = get_vector_store()
+    clean_query = sanitize_and_mask(query)
+    search_query = _add_source_guidance(clean_query, context.allowed_spaces, store)
+    matches = store.search(search_query, top_k, context.allowed_spaces)
     return get_permission_service().filter_chunks(context, matches)[:top_k]
 
 
@@ -98,6 +101,42 @@ def _build_retrieval_query(clean_query: str, thread_context: list[dict[str, str]
     if not prior:
         return clean_query
     return f"{clean_query} {' '.join(reversed(prior))}"
+
+
+def _add_source_guidance(query: str, allowed_spaces: list[str], store) -> str:
+    """Append descriptions of lexically relevant allowed sources for retrieval only."""
+    query_terms = {
+        term.lower() for term in re.findall(r"\b[a-z0-9]+\b", query)
+        if len(term) > 2 and term.lower() not in {
+            "the", "and", "for", "with", "who", "what", "when", "where", "how",
+            "does", "our", "your", "about", "from", "into", "are", "is", "was",
+            "were", "can", "could", "would", "should", "that", "this",
+        }
+    }
+    if not query_terms:
+        return query
+    try:
+        sources = store.list_sources()
+    except Exception:
+        logger.info("Source descriptions unavailable; using question-only retrieval")
+        return query
+
+    allowed = {space.upper() for space in allowed_spaces}
+    ranked: list[tuple[int, str, str]] = []
+    for source in sources:
+        space = str(source.get("space_key") or "").upper()
+        description = str(source.get("description") or "").strip()
+        if space not in allowed or not description:
+            continue
+        description_terms = {term.lower() for term in re.findall(r"\b[a-z0-9]+\b", description)}
+        overlap = len(query_terms & description_terms)
+        if overlap:
+            ranked.append((overlap, space, sanitize_and_mask(description)[:500]))
+    ranked.sort(key=lambda item: (-item[0], item[1]))
+    guidance = [description for _, _, description in ranked[:2]]
+    if not guidance:
+        return query
+    return f"{query}\nRelevant source descriptions for retrieval guidance only: {' | '.join(guidance)}"
 
 
 def _gemini_answer(
@@ -249,8 +288,10 @@ def answer_question(
             answer = "Please include a question so I can search the knowledge base."
         else:
             search_query = _build_retrieval_query(clean, thread_context)
+            store = get_vector_store()
+            search_query = _add_source_guidance(search_query, context.allowed_spaces, store)
             fetch_count = int(os.getenv("RAG_FETCH_K", "21"))
-            raw = get_vector_store().search(search_query, top_k=fetch_count, allowed_spaces=context.allowed_spaces)
+            raw = store.search(search_query, top_k=fetch_count, allowed_spaces=context.allowed_spaces)
             retrieved = len(raw)
             matches = service.filter_chunks(context, raw)[:int(os.getenv("RAG_TOP_K", "7"))]
             if not matches:
