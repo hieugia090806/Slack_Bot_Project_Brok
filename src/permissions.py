@@ -198,10 +198,17 @@ class ConfluenceCloudChecker:
         except requests.RequestException as exc:
             raise PermissionCheckError("transport_error") from exc
         if response.status_code in (401, 403):
-            raise PermissionCheckError("token_unauthorized", response.status_code)
+            reason = "authentication_failed" if response.status_code == 401 else "authorization_failed"
+            endpoint = re.sub(r"/rest/api/content/[^/]+/permission/check", "/rest/api/content/{page_id}/permission/check", path)
+            logger.warning("Confluence permission request failed method=%s endpoint=%s status=%d category=%s", method.upper(), endpoint, response.status_code, reason)
+            raise PermissionCheckError(reason, response.status_code)
         if response.status_code == 429 or response.status_code >= 500:
+            endpoint = re.sub(r"/rest/api/content/[^/]+/permission/check", "/rest/api/content/{page_id}/permission/check", path)
+            logger.warning("Confluence permission request failed method=%s endpoint=%s status=%d category=transient_http_error", method.upper(), endpoint, response.status_code)
             raise PermissionCheckError("transient_http_error", response.status_code)
         if response.status_code >= 400:
+            endpoint = re.sub(r"/rest/api/content/[^/]+/permission/check", "/rest/api/content/{page_id}/permission/check", path)
+            logger.warning("Confluence permission request failed method=%s endpoint=%s status=%d category=http_error", method.upper(), endpoint, response.status_code)
             raise PermissionCheckError("http_error", response.status_code)
         try:
             return response.json()
@@ -319,17 +326,17 @@ class ConfluenceCloudChecker:
         page_id = results[0].get("homepageId") or homepage.get("id")
         return str(page_id) if page_id else None
 
-    def can_read_space(self, email: str, space_key: str) -> bool:
+    def can_read_space(self, account_id: str, space_key: str) -> bool:
         """Probe read access on the space homepage."""
         homepage = self._space_homepage(space_key)
-        return self.can_read_page(email, homepage) if homepage else False
+        return self.can_read_page(account_id, homepage) if homepage else False
 
-    def can_read_page(self, email: str, page_id: str) -> bool:
-        """Check content read permission using the normalized email identity."""
+    def can_read_page(self, account_id: str, page_id: str) -> bool:
+        """Check content read permission using the Atlassian account ID."""
         data = self._request(
             "POST",
             f"/rest/api/content/{page_id}/permission/check",
-            json_body={"subject": {"type": "user", "identifier": email}, "operation": "read"},
+            json_body={"subject": {"type": "user", "identifier": account_id}, "operation": "read"},
         )
         decision = data.get("hasPermission")
         if not isinstance(decision, bool):
@@ -364,7 +371,7 @@ class PermissionService:
             raise
         except Exception as exc:
             logger.warning("Permission source lookup failed type=%s sqlstate=%s", type(exc).__name__, getattr(exc, "pgcode", None) or getattr(exc, "sqlstate", None) or "-")
-            context.stats["errors"] += 1
+            context.stats["denials"] += 1
             raise StoreUnavailableError("Permission source lookup failed") from exc
         space_keys = sorted({str(source["space_key"]).strip().upper() for source in sources if source.get("space_key")} | {key.upper() for key in __import__("src.space_config", fromlist=["get_target_spaces"]).get_target_spaces()})
         static_spaces = _static_spaces(normalized)
@@ -404,15 +411,25 @@ class PermissionService:
                     context.stats["denials"] += 1
             else:
                 stale.append(space)
+        cloud_checker = isinstance(self.checker, ConfluenceCloudChecker)
         if not stale:
             context.decision_path = "cache" if cached_rows else "none"
             return context
 
-        # Use the verified email for live checks; no account ID lookup is needed.
-        identity = normalized
-        lookup_status = "found" if identity else "not_found"
-        if identity is None:
-            reason = "lookup_error" if lookup_status == "error" else "lookup_unavailable" if lookup_status == "unavailable" else "account_not_found"
+        if cloud_checker:
+            context.strategy_results = lookup_outcomes(self.checker, normalized)
+            found = next((item for item in context.strategy_results if item.status == "found" and item.account_id), None)
+            context.account_id = found.account_id if found else None
+
+        # Custom injected checkers retain their historical email-based protocol;
+        # the concrete Confluence adapter requires a resolved Atlassian account ID.
+        identity = context.account_id if cloud_checker else normalized
+        lookup_status = "found" if identity else (
+            "error" if any(item.status == "error" for item in context.strategy_results)
+            else "not_found"
+        )
+        if not identity:
+            reason = "lookup_error" if lookup_status == "error" else "account_id_unresolved"
             if lookup_status == "unavailable":
                 outcomes = context.strategy_results
                 strategy_details = ",".join(
@@ -438,14 +455,13 @@ class PermissionService:
                 )
             context.stats["denials"] += len(stale) if not context.allowed_spaces else 0
             return context
-        context.account_id = None
         context.decision_path = "live"
         ttl_grant = int(os.getenv("PERMISSION_CACHE_TTL_SECONDS", "900"))
         ttl_deny = int(os.getenv("PERMISSION_NEGATIVE_TTL_SECONDS", "300"))
 
         def check_space(space_key: str) -> tuple[str, bool | None, str | None]:
             try:
-                decision = self.checker.can_read_space(normalized, space_key)
+                decision = self.checker.can_read_space(identity, space_key)
                 if not isinstance(decision, bool):
                     raise PermissionCheckError("ambiguous_space_result")
                 return space_key, decision, None
@@ -473,7 +489,7 @@ class PermissionService:
             if grant is None:
                 context.stats["errors"] += 1
                 context.stats["denials"] += 1
-                reason = "token_unauthorized" if error and "unauthorized" in error else "transient_error"
+                reason = error if error in {"authentication_failed", "authorization_failed"} else "transient_error"
                 logger.warning("Permission check denied reason=%s", reason)
                 continue
             expires = now + timedelta(seconds=ttl_grant if grant else ttl_deny)
@@ -559,14 +575,19 @@ class PermissionService:
         for page_id in candidates_by_page:
             cached = self._get_page_cached(context.email, page_id)
             if cached is None:
-                to_check.append(page_id)
-                context.stats["page_live_checks"] += 1
+                if isinstance(self.checker, ConfluenceCloudChecker) and not context.account_id:
+                    decisions[page_id] = False
+                    context.stats["denials"] += 1
+                else:
+                    to_check.append(page_id)
+                    context.stats["page_live_checks"] += 1
             else:
                 context.stats["page_cache_hits"] += 1
                 decisions[page_id] = cached
         def check_page(page_id: str) -> tuple[str, bool | None, str | None]:
             try:
-                decision = self.checker.can_read_page(context.email, page_id)
+                identity = context.account_id if isinstance(self.checker, ConfluenceCloudChecker) else context.email
+                decision = self.checker.can_read_page(identity, page_id)
                 if not isinstance(decision, bool):
                     raise PermissionCheckError("ambiguous_page_result")
                 return page_id, decision, None
