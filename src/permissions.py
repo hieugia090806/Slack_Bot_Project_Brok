@@ -652,7 +652,7 @@ class PermissionService:
                         restriction_state = "restricted" if metadata.get("has_restrictions") is True else "unrestricted" if metadata.get("has_restrictions") is False else "unknown"
                     record_removed(chunk, reason, restriction_state)
         target_removed = [item for item in removed if item["page_id"] == "12976140"]
-        logger.info(
+        logger.warning(
             "Permission filter diagnostics before=%d after=%d removed_count=%d removed=%s target_page_id=12976140 target_removed=%s target_reasons=%s",
             len(chunks), len(output), len(removed), removed, bool(target_removed),
             sorted({str(item["reason"]) for item in target_removed}),

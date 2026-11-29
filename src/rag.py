@@ -45,7 +45,7 @@ def _log_retrieval_candidates(stage: str, chunks: list[dict[str, Any]]) -> None:
             "score": chunk.get("score"),
         })
     target_present = any(_chunk_page_id(chunk) == _DIAGNOSTIC_PAGE_ID for chunk in chunks)
-    logger.info(
+    logger.warning(
         "RAG retrieval stage=%s candidate_count=%d target_page_id=%s target_present=%s candidates=%s",
         stage, len(candidates), _DIAGNOSTIC_PAGE_ID, target_present, candidates,
     )
@@ -306,7 +306,7 @@ def answer_question(
     try:
         service = get_permission_service()
         context: PermissionContext = service.resolve_request_context(email)
-        logger.info(
+        logger.warning(
             "RAG permission resolution decision_path=%s allowed_spaces=%s account_id_resolved=%s",
             context.decision_path, sorted(context.allowed_spaces), bool(context.account_id),
         )
@@ -322,14 +322,14 @@ def answer_question(
             fetch_count = int(os.getenv("RAG_FETCH_K", "50"))
             raw = store.search(search_query, top_k=fetch_count, allowed_spaces=context.allowed_spaces)
             retrieved = len(raw)
-            logger.info("RAG raw hybrid search path=%s", getattr(store, "last_search_path", "unknown"))
+            logger.warning("RAG raw hybrid search path=%s", getattr(store, "last_search_path", "unknown"))
             _log_retrieval_candidates("raw_search", raw)
             permitted = service.filter_chunks(context, raw)
             final_top_k = int(os.getenv("RAG_TOP_K", "7"))
             matches = permitted[:final_top_k]
             target_permitted = any(_chunk_page_id(item) == _DIAGNOSTIC_PAGE_ID for item in permitted)
             target_selected = any(_chunk_page_id(item) == _DIAGNOSTIC_PAGE_ID for item in matches)
-            logger.info(
+            logger.warning(
                 "RAG final selection permitted_count=%d selected_count=%d top_k=%d target_page_id=%s permitted=%s selected=%s excluded_by_top_k=%s",
                 len(permitted), len(matches), final_top_k, _DIAGNOSTIC_PAGE_ID,
                 target_permitted, target_selected, target_permitted and not target_selected,
