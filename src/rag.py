@@ -10,7 +10,7 @@ from typing import Any
 
 from src.db import StoreUnavailableError
 from src.embedding import EmbeddingUnavailableError, configured_gemini_keys
-from src.permissions import PermissionContext, get_permission_service
+from src.permissions import ConfluenceCloudChecker, PermissionContext, get_permission_service
 from src.sanitization import sanitize_and_mask
 from src.vector_store import get_vector_store
 
@@ -306,9 +306,16 @@ def answer_question(
     try:
         service = get_permission_service()
         context: PermissionContext = service.resolve_request_context(email)
+        cloud_checker_used = isinstance(service.checker, ConfluenceCloudChecker)
+        lookup_attempted = cloud_checker_used and bool(context.strategy_results)
+        lookup_cache_used = any(item.strategy == "lookup_cache" for item in context.strategy_results)
+        lookup_strategy_status = [
+            (item.strategy, item.status) for item in context.strategy_results
+        ]
         logger.warning(
-            "RAG permission resolution decision_path=%s allowed_spaces=%s account_id_resolved=%s",
+            "RAG permission resolution decision_path=%s allowed_spaces=%s account_id_resolved=%s cloud_checker_used=%s account_lookup_attempted=%s lookup_strategy_status=%s lookup_process_cache_used=%s",
             context.decision_path, sorted(context.allowed_spaces), bool(context.account_id),
+            cloud_checker_used, lookup_attempted, lookup_strategy_status, lookup_cache_used,
         )
         access = bool(context.allowed_spaces)
         if not access:
