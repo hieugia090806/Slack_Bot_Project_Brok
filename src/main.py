@@ -26,7 +26,8 @@ from fastapi.responses import JSONResponse
 from src.confluence_client import ConfluenceClient
 from src.db import StoreUnavailableError, verify_schema
 from src.embedding import EmbeddingUnavailableError, generate_embeddings, is_daily_quota_exhausted, next_daily_quota_reset
-from src.slack_app import maybe_schedule_lazy_sync, schedule_startup_sync, slack_handler
+from src.slack_app import slack_app, slack_handler
+from src.sync_jobs import run_sync_job_worker
 from src.vector_store import get_vector_store
 
 logger = logging.getLogger(__name__)
@@ -36,6 +37,7 @@ _health_ok = False
 _background_tasks: set[asyncio.Task] = set()
 _lazy_sync_lock = Lock()
 _last_lazy_sync_check = 0.0
+_sync_worker_lock = Lock()
 
 
 def _retain_task(task: asyncio.Task) -> None:
@@ -44,8 +46,26 @@ def _retain_task(task: asyncio.Task) -> None:
     task.add_done_callback(_background_tasks.discard)
 
 
+def _start_manual_sync_recovery_worker(app: FastAPI) -> None:
+    """Start a queue consumer that only recovers explicitly requested manual jobs."""
+    with _sync_worker_lock:
+        worker = getattr(app.state, "sync_job_worker", None)
+        if worker is not None and worker.is_alive():
+            return
+        stop_event = Event()
+        slack_client = getattr(slack_app, "client", None) if slack_app is not None else None
+        worker = Thread(
+            target=run_sync_job_worker, args=(stop_event, slack_client),
+            name="brok-sync-job-worker", daemon=True,
+        )
+        app.state.sync_job_worker_stop = stop_event
+        app.state.sync_job_worker = worker
+        worker.start()
+        logger.info("Manual sync job recovery worker started")
+
+
 def _check_db_health(app: FastAPI, force: bool = False) -> bool:
-    """Recheck schema at most every thirty seconds and schedule recovery sync."""
+    """Recheck schema at most every thirty seconds and start manual-job recovery."""
     global _last_health_check, _health_ok
     now = time.monotonic()
     with _health_lock:
@@ -60,20 +80,29 @@ def _check_db_health(app: FastAPI, force: bool = False) -> bool:
             _health_ok = False
             logger.warning("Database health check failed")
         app.state.db_ok = _health_ok
-        if _health_ok and not was_ok:
-            app.state.ingestion_future = schedule_startup_sync()
+        if _health_ok:
+            worker = getattr(app.state, "sync_job_worker", None)
+            if was_ok and worker is not None and not worker.is_alive():
+                logger.error("Manual sync job worker exited unexpectedly; restarting it")
+            _start_manual_sync_recovery_worker(app)
         return _health_ok
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Verify database state and schedule background startup sync."""
+    """Verify database state and recover only persisted manual jobs."""
     app.state.db_ok = _check_db_health(app, force=True)
     if app.state.db_ok:
-        app.state.ingestion_future = schedule_startup_sync()
-    else:
-        app.state.ingestion_future = None
-    yield
+        _start_manual_sync_recovery_worker(app)
+    try:
+        yield
+    finally:
+        stop_event = getattr(app.state, "sync_job_worker_stop", None)
+        worker = getattr(app.state, "sync_job_worker", None)
+        if stop_event is not None:
+            stop_event.set()
+        if worker is not None:
+            worker.join(timeout=5)
 
 
 app = FastAPI(title="Slack RAG Bot (Brok)", version="1.1.0", lifespan=lifespan)
@@ -182,20 +211,11 @@ def health() -> dict[str, object]:
 
 @app.post("/slack/events")
 async def slack_events(request: Request):
-    """Handle Slack events without waiting for a scheduled sync."""
+    """Handle Slack events without triggering automatic synchronization."""
     retry_number = request.headers.get("X-Slack-Retry-Num")
     if retry_number is not None:
         logger.info("Skipped Slack retry retry_num=%s", retry_number)
         return {"ok": True}
-    if app.state.db_ok:
-        global _last_lazy_sync_check
-        now = time.monotonic()
-        with _lazy_sync_lock:
-            should_check = now - _last_lazy_sync_check >= 60
-            if should_check:
-                _last_lazy_sync_check = now
-        if should_check:
-            _retain_task(asyncio.create_task(asyncio.to_thread(maybe_schedule_lazy_sync)))
     if slack_handler is None:
         return {"ok": False, "error": "Slack adapter unavailable"}
     return await slack_handler.handle(request)

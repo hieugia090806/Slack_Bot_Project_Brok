@@ -278,11 +278,20 @@ class _GeminiKeyUnavailable(RuntimeError):
 
 
 def configured_gemini_keys() -> list[tuple[str, str]]:
-    """Return configured Gemini key slots in primary-first order."""
-    return [(slot, value) for slot, value in (
-        ("primary", os.getenv("SLACK_API_KEY_1", "").strip()),
-        ("secondary", os.getenv("SLACK_API_KEY_2", "").strip()),
-    ) if value]
+    """Return all configured numbered Gemini keys in numeric order."""
+    numbered: list[tuple[int, str, str]] = []
+    for name, raw_value in os.environ.items():
+        match = re.fullmatch(r"SLACK_API_KEY_(\d+)", name)
+        if not match:
+            continue
+        value = raw_value.strip()
+        if not value:
+            continue
+        number = int(match.group(1))
+        slot = {1: "primary", 2: "secondary"}.get(number, f"slot_{number}")
+        numbered.append((number, slot, value))
+    numbered.sort(key=lambda item: item[0])
+    return [(slot, value) for _, slot, value in numbered]
 
 
 def _key_state_locked(key_slot: str, api_key: str) -> _GeminiKeyState:

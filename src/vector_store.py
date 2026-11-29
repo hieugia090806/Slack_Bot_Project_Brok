@@ -106,8 +106,24 @@ class PostgresVectorStore:
         """Store successful sync freshness and source watermark."""
         with cursor() as cur:
             cur.execute(
-                "UPDATE public.knowledge_sources SET last_synced_at=%s,sync_watermark=%s WHERE source_id=%s",
+                "UPDATE public.knowledge_sources SET last_synced_at=%s,sync_watermark=%s,latest_listing_complete=true,latest_listing_error=NULL WHERE source_id=%s",
                 (last_synced_at, watermark, source_id),
+            )
+
+    def update_source_listing(self, source_id, page_count: int, completed_at) -> None:
+        """Persist counts only from a complete current and archived listing."""
+        with cursor() as cur:
+            cur.execute(
+                "UPDATE public.knowledge_sources SET last_page_count=%s,last_complete_listing_at=%s,latest_listing_complete=true,latest_listing_error=NULL WHERE source_id=%s",
+                (page_count, completed_at, source_id),
+            )
+
+    def mark_source_listing_incomplete(self, source_id, reason: str) -> None:
+        """Retain the last complete page count while marking the latest scan stale."""
+        with cursor() as cur:
+            cur.execute(
+                "UPDATE public.knowledge_sources SET latest_listing_complete=false,latest_listing_error=%s WHERE source_id=%s",
+                (reason[:1000], source_id),
             )
 
     def enqueue_embedding_job(self, source_id, external_doc_id: str, payload: dict[str, Any], not_before=None) -> None:
@@ -425,10 +441,10 @@ class PostgresVectorStore:
                 (email, space_key, can_read, account_id, expires_at, source),
             )
 
-    def start_sync_run(self, source_id, trigger_type: str):
+    def start_sync_run(self, source_id, trigger_type: str, sync_job_id=None):
         """Create a running sync audit row."""
         with cursor() as cur:
-            cur.execute("INSERT INTO public.sync_runs(source_id,trigger_type,status) VALUES(%s,%s,'running') RETURNING sync_run_id", (source_id, trigger_type))
+            cur.execute("INSERT INTO public.sync_runs(source_id,trigger_type,status,sync_job_id) VALUES(%s,%s,'running',%s) RETURNING sync_run_id", (source_id, trigger_type, sync_job_id))
             return cur.fetchone()["sync_run_id"]
 
     def finish_sync_run(self, run_id, status: str, pages_checked: int, pages_changed: int, pages_deleted: int, chunks_upserted: int) -> None:
@@ -457,7 +473,102 @@ class PostgresVectorStore:
             cur.execute("SELECT source_id,trigger_type,status,pages_checked,pages_changed,pages_deleted,chunks_upserted,started_at,finished_at FROM public.sync_runs ORDER BY started_at DESC LIMIT %s", (max(1, min(limit, 100)),))
             return cur.fetchall()
 
-    def operational_status(self) -> dict[str, Any]:
+    def create_sync_job(self, requested_spaces: list[str], request_key: str, channel_id: str, thread_ts: str) -> tuple[dict[str, Any], bool]:
+        """Create a persistent manual job or return the matching active job."""
+        with cursor() as cur:
+            cur.execute(
+                "INSERT INTO public.sync_jobs(request_key,requested_spaces,slack_channel_id,slack_thread_ts) "
+                "VALUES(%s,%s,%s,%s) ON CONFLICT(request_key) "
+                "WHERE status IN ('queued','running','paused') DO NOTHING RETURNING *",
+                (request_key, requested_spaces, channel_id, thread_ts),
+            )
+            row = cur.fetchone()
+            if row:
+                return row, True
+            cur.execute(
+                "SELECT * FROM public.sync_jobs WHERE request_key=%s AND status IN ('queued','running','paused') "
+                "ORDER BY created_at DESC LIMIT 1",
+                (request_key,),
+            )
+            return cur.fetchone(), False
+
+    def set_sync_job_message(self, sync_job_id, message_ts: str) -> None:
+        """Remember the Slack message that the worker should update."""
+        with cursor() as cur:
+            cur.execute("UPDATE public.sync_jobs SET slack_progress_ts=%s,updated_at=now() WHERE sync_job_id=%s", (message_ts, sync_job_id))
+
+    def claim_sync_job(self, lease_token: str, lease_seconds: int = 240):
+        """Atomically acquire the global worker lease and claim one manual job."""
+        with cursor() as cur:
+            cur.execute(
+                "WITH worker AS (UPDATE public.sync_worker_state SET lease_token=%s,lease_expires_at=now()+(%s * interval '1 second'),updated_at=now() "
+                "WHERE singleton=true AND (lease_expires_at IS NULL OR lease_expires_at<=now()) RETURNING lease_token), "
+                "candidate AS (SELECT j.sync_job_id,j.status AS previous_status FROM public.sync_jobs j,worker "
+                "WHERE (j.status='queued' AND j.next_attempt_at<=now() AND (j.slack_progress_ts IS NOT NULL OR j.created_at<=now()-interval '10 seconds')) "
+                "OR (j.status='paused' AND j.next_attempt_at<=now()) "
+                "OR (j.status='running' AND (j.lease_expires_at IS NULL OR j.lease_expires_at<=now())) "
+                "ORDER BY j.next_attempt_at,j.created_at FOR UPDATE OF j SKIP LOCKED LIMIT 1) "
+                "UPDATE public.sync_jobs j SET status='running',stage='starting',lease_token=%s,"
+                "lease_expires_at=now()+(%s * interval '1 second'),next_attempt_at=now(),"
+                "started_at=COALESCE(j.started_at,now()),updated_at=now() FROM candidate c "
+                "WHERE j.sync_job_id=c.sync_job_id RETURNING j.*,c.previous_status AS claimed_from_status",
+                (lease_token, lease_seconds, lease_token, lease_seconds),
+            )
+            row = cur.fetchone()
+            if row is None:
+                cur.execute("UPDATE public.sync_worker_state SET lease_token=NULL,lease_expires_at=NULL,updated_at=now() WHERE singleton=true AND lease_token=%s", (lease_token,))
+            return row
+
+    def renew_sync_job_lease(self, sync_job_id, lease_token: str, lease_seconds: int = 240) -> bool:
+        """Renew a sync job lease only while its owner token still matches."""
+        with cursor() as cur:
+            cur.execute(
+                "WITH worker AS (UPDATE public.sync_worker_state SET lease_expires_at=now()+(%s * interval '1 second'),updated_at=now() "
+                "WHERE singleton=true AND lease_token=%s AND lease_expires_at>now() RETURNING lease_token) "
+                "UPDATE public.sync_jobs SET lease_expires_at=now()+(%s * interval '1 second'),updated_at=now() "
+                "WHERE sync_job_id=%s AND status='running' AND lease_token=%s AND lease_expires_at>now() "
+                "AND EXISTS(SELECT 1 FROM worker)",
+                (lease_seconds, lease_token, lease_seconds, sync_job_id, lease_token),
+            )
+            return cur.rowcount == 1
+
+    def update_sync_job_progress(self, sync_job_id, lease_token: str, stage: str, progress: dict[str, Any]) -> bool:
+        """Persist batch-level progress under the current worker lease."""
+        with cursor() as cur:
+            cur.execute(
+                "UPDATE public.sync_jobs SET stage=%s,progress=%s,updated_at=now() "
+                "WHERE sync_job_id=%s AND status='running' AND lease_token=%s AND lease_expires_at>now()",
+                (stage, _json(progress), sync_job_id, lease_token),
+            )
+            return cur.rowcount == 1
+
+    def pause_sync_job(self, sync_job_id, lease_token: str, retry_at, reason: str, stage: str, progress: dict[str, Any]) -> bool:
+        """Persist a deferred retry and release the worker lease."""
+        with cursor() as cur:
+            cur.execute(
+                "UPDATE public.sync_jobs SET status='paused',stage=%s,progress=%s,next_attempt_at=%s,last_error=%s,"
+                "lease_token=NULL,lease_expires_at=NULL,updated_at=now() WHERE sync_job_id=%s AND lease_token=%s",
+                (stage, _json(progress), retry_at, reason[:1000], sync_job_id, lease_token),
+            )
+            updated = cur.rowcount == 1
+            if updated:
+                cur.execute("UPDATE public.sync_worker_state SET lease_token=NULL,lease_expires_at=NULL,updated_at=now() WHERE singleton=true AND lease_token=%s", (lease_token,))
+            return updated
+
+    def finish_sync_job(self, sync_job_id, lease_token: str, status: str, stage: str, progress: dict[str, Any], error: str | None = None) -> bool:
+        """Finish a job and release the lease held by its worker."""
+        with cursor() as cur:
+            cur.execute(
+                "UPDATE public.sync_jobs SET status=%s,stage=%s,progress=%s,last_error=%s,finished_at=now(),updated_at=now(),"
+                "lease_token=NULL,lease_expires_at=NULL WHERE sync_job_id=%s AND lease_token=%s",
+                (status, stage, _json(progress), error[:1000] if error else None, sync_job_id, lease_token),
+            )
+            updated = cur.rowcount == 1
+            if updated:
+                cur.execute("UPDATE public.sync_worker_state SET lease_token=NULL,lease_expires_at=NULL,updated_at=now() WHERE singleton=true AND lease_token=%s", (lease_token,))
+            return updated
+
+    def operational_status(self, requested_spaces: list[str] | None = None) -> dict[str, Any]:
         """Read-only aggregate snapshot for authorized operational commands."""
         with cursor() as cur:
             cur.execute(
@@ -485,7 +596,41 @@ class PostgresVectorStore:
                 "WHERE s.provider='confluence' ORDER BY s.space_key"
             )
             spaces = cur.fetchall()
-        return {"documents": documents, "chunks": chunks, "source_count": sources["n"], "jobs": jobs, "spaces": spaces}
+            cur.execute(
+                "WITH requested AS (SELECT upper(unnest(%s::text[])) AS space_key), "
+                "sources AS (SELECT source_id,upper(space_key) AS space_key,last_synced_at,last_page_count,last_complete_listing_at,latest_listing_complete,latest_listing_error FROM public.knowledge_sources WHERE provider='confluence'), "
+                "space_keys AS (SELECT space_key FROM requested UNION SELECT space_key FROM sources), "
+                "space_sources AS (SELECT k.space_key,s.source_id,s.last_synced_at,s.last_page_count,s.last_complete_listing_at,s.latest_listing_complete,s.latest_listing_error FROM space_keys k LEFT JOIN sources s USING(space_key)), "
+                "doc_stats AS (SELECT source_id,count(*) AS documents_stored,count(*) FILTER(WHERE lifecycle_status='active') AS active_documents,count(*) FILTER(WHERE lifecycle_status='archived') AS archived_documents,count(*) FILTER(WHERE EXISTS(SELECT 1 FROM public.document_chunks c WHERE c.document_id=d.document_id)) AS documents_with_chunks FROM public.documents d GROUP BY source_id), "
+                "chunk_stats AS (SELECT d.source_id,count(c.document_id) AS total_chunks,count(c.document_id) FILTER(WHERE c.embedding IS NOT NULL) AS embedded_chunks FROM public.documents d LEFT JOIN public.document_chunks c ON c.document_id=d.document_id GROUP BY d.source_id), "
+                "embedding_stats AS (SELECT source_id,count(*) FILTER(WHERE status IN ('pending_embedding','partial','embedding')) AS pending_embeddings,count(*) FILTER(WHERE status='failed') AS failed_embeddings FROM public.embedding_jobs GROUP BY source_id) "
+                "SELECT ss.space_key,ss.last_synced_at,ss.last_page_count,ss.last_complete_listing_at,ss.latest_listing_complete,ss.latest_listing_error,"
+                "COALESCE(ds.documents_stored,0) AS documents_stored,COALESCE(ds.active_documents,0) AS active_documents,COALESCE(ds.archived_documents,0) AS archived_documents,COALESCE(ds.documents_with_chunks,0) AS documents_with_chunks,"
+                "COALESCE(cs.total_chunks,0) AS total_chunks,COALESCE(cs.embedded_chunks,0) AS embedded_chunks,COALESCE(es.pending_embeddings,0) AS pending_embeddings,COALESCE(es.failed_embeddings,0) AS failed_embeddings,"
+                "r.status AS latest_run_status,r.started_at AS latest_run_started_at,job.sync_job_id,job.status AS current_job_status,job.stage AS current_job_stage,job.progress AS current_job_progress,job.next_attempt_at "
+                "FROM space_sources ss LEFT JOIN doc_stats ds USING(source_id) LEFT JOIN chunk_stats cs USING(source_id) LEFT JOIN embedding_stats es USING(source_id) "
+                "LEFT JOIN LATERAL(SELECT status,started_at FROM public.sync_runs WHERE source_id=ss.source_id ORDER BY started_at DESC LIMIT 1) r ON true "
+                "LEFT JOIN LATERAL(SELECT sync_job_id,status,stage,progress,next_attempt_at FROM public.sync_jobs WHERE status IN ('queued','running','paused') AND requested_spaces @> ARRAY[ss.space_key]::text[] ORDER BY created_at DESC LIMIT 1) job ON true "
+                "ORDER BY ss.space_key",
+                (requested_spaces or [],),
+            )
+            space_stats = cur.fetchall()
+            cur.execute("SELECT status,count(*) AS n FROM public.sync_jobs GROUP BY status ORDER BY status")
+            sync_job_counts = cur.fetchall()
+            cur.execute(
+                "SELECT CASE WHEN lease_expires_at>now() THEN 'running' ELSE 'idle' END AS status,lease_expires_at "
+                "FROM public.sync_worker_state WHERE singleton=true"
+            )
+            sync_worker = cur.fetchone()
+            cur.execute(
+                "SELECT sync_job_id,requested_spaces,status,stage,progress,next_attempt_at,last_error,created_at,updated_at "
+                "FROM public.sync_jobs WHERE status IN ('queued','running','paused','failed') ORDER BY created_at DESC LIMIT 20"
+            )
+            sync_jobs = cur.fetchall()
+        return {
+            "documents": documents, "chunks": chunks, "source_count": sources["n"], "jobs": jobs, "spaces": spaces,
+            "space_stats": space_stats, "sync_job_counts": sync_job_counts, "sync_worker": sync_worker, "sync_jobs": sync_jobs,
+        }
 
     def operational_diagnostics(self) -> dict[str, Any]:
         """Read-only details for ingestion and embedding queue diagnosis."""

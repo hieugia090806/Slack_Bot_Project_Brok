@@ -167,14 +167,10 @@ def parse_sync_command(text: str) -> tuple[str, str | None] | None:
         return None
     if len(parts) == 1:
         return "all", None
-    if len(parts) == 2 and parts[1].lower() == "full":
-        if os.getenv("SYNC_ALLOW_FULL", "false").lower() == "true":
-            return "full", None
-        return "invalid", None
     if len(parts) == 2:
+        if parts[1].lower() == "full":
+            return "invalid", None
         return "space", parts[1].upper()
-    if len(parts) >= 3 and parts[1].lower() == "page":
-        return "page", " ".join(parts[2:])
     return "invalid", None
 
 
@@ -240,10 +236,11 @@ def _claim_cooldown(user_id: str, mode: str) -> bool:
         return True
 
 
-def _reply(client, channel: str, thread_ts: str, text: str, sources: list[dict] | None = None) -> None:
+def _reply(client, channel: str, thread_ts: str, text: str, sources: list[dict] | None = None):
     """Post an answer or neutral sync status in the original thread."""
-    client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=text, blocks=build_slack_blocks(text, sources or []))
+    response = client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=text, blocks=build_slack_blocks(text, sources or []))
     _mark_thread_participated(channel, thread_ts)
+    return response
 
 
 def _format_operational_status(report: dict[str, Any]) -> str:
@@ -257,6 +254,45 @@ def _format_operational_status(report: dict[str, Any]) -> str:
         "Embedding jobs:",
     ]
     lines.extend([f"• {row['status']}: {row['n']}" for row in report["jobs"]] or ["• none"])
+    sync_counts = {row["status"]: row["n"] for row in report.get("sync_job_counts", [])}
+    running_sync_jobs = int(sync_counts.get("running", 0))
+    active_sync_jobs = running_sync_jobs + int(sync_counts.get("queued", 0))
+    paused_sync_jobs = int(sync_counts.get("paused", 0))
+    failed_sync_jobs = int(sync_counts.get("failed", 0))
+    lines.append("*Sync worker*")
+    worker_status = (report.get("sync_worker") or {}).get("status", "idle")
+    lines.append(f"• Status: {worker_status} · active jobs: {active_sync_jobs} · paused jobs: {paused_sync_jobs} · failed jobs: {failed_sync_jobs}")
+    last_sync = max((row.get("last_synced_at") for row in report.get("space_stats", []) if row.get("last_synced_at")), default=None)
+    lines.append(f"• Last successful sync: {last_sync or 'never'}")
+    lines.append("*Space indexing*")
+    for row in report.get("space_stats", []):
+        page_count = row.get("last_page_count")
+        page_text = str(page_count) if page_count is not None else "not yet recorded"
+        if row.get("latest_listing_complete") is False:
+            page_text += " (stale; latest listing incomplete)"
+        elif page_count is not None and row.get("last_complete_listing_at"):
+            page_text += f" (complete listing {row['last_complete_listing_at']})"
+        current_job = row.get("current_job_status") or row.get("latest_run_status") or "none"
+        job_stage = row.get("current_job_stage")
+        current_progress = row.get("current_job_progress") or {}
+        space_progress = (current_progress.get("spaces") or {}).get(row["space_key"], {})
+        progress_text = ""
+        if space_progress:
+            progress_text = f" · {space_progress.get('pages_processed', 0)}/{space_progress.get('pages_discovered', 0)} pages"
+        if job_stage:
+            current_job = f"{current_job} / {job_stage}{progress_text}"
+        lines.append(
+            f"• {row['space_key']}: Confluence pages {page_text}; documents {row['documents_stored']} "
+            f"({row['active_documents']} active, {row['archived_documents']} archived, {row['documents_with_chunks']} with chunks); "
+            f"chunks {row['total_chunks']} ({row['embedded_chunks']} embedded); embeddings pending {row['pending_embeddings']}, "
+            f"failed {row['failed_embeddings']}; last successful sync {row['last_synced_at'] or 'never'}; current sync {current_job}"
+        )
+    if report.get("sync_jobs"):
+        lines.append("*Active/paused sync jobs*")
+        for job in report["sync_jobs"]:
+            if job["status"] not in {"queued", "running", "paused"}:
+                continue
+            lines.append(f"• {job['sync_job_id']}: {', '.join(job['requested_spaces'])} · {job['status']} / {job['stage']} · retry {job['next_attempt_at']}")
     lines.append("*Spaces*")
     if report["spaces"]:
         lines.extend(
@@ -298,7 +334,7 @@ def _run_operational_command(client, channel: str, thread_ts: str, email: str, c
         return
     try:
         store = get_vector_store()
-        report = store.operational_status() if command == "status" else store.operational_diagnostics()
+        report = store.operational_status(get_target_spaces()) if command == "status" else store.operational_diagnostics()
         response = _format_operational_status(report) if command == "status" else _format_operational_diagnostics(report)
     except Exception as exc:
         logger.warning("Operational report failed command=%s reason=%s", command, type(exc).__name__)
@@ -307,8 +343,7 @@ def _run_operational_command(client, channel: str, thread_ts: str, email: str, c
 
 
 def _run_manual_sync(client, channel: str, thread_ts: str, user_id: str, email: str, command: tuple[str, str | None]) -> None:
-    """Authorize and run one manual sync without returning any document content."""
-    global _sync_in_progress
+    """Authorize and persist one manual sync request for the durable worker."""
     mode, value = command
     neutral = "I couldn't find anything relevant that you have access to."
     if not email:
@@ -329,56 +364,46 @@ def _run_manual_sync(client, channel: str, thread_ts: str, user_id: str, email: 
         _reply(client, channel, thread_ts, neutral)
         return
     allowed = set(context.allowed_spaces)
-    client_api = ConfluenceClient()
     if mode == "space" and value not in allowed:
         _reply(client, channel, thread_ts, neutral)
         return
-    if mode == "page":
-        try:
-            page_id, space_key = client_api.parse_page_ref(value or "")
-            if space_key is None:
-                space_key = client_api.get_page_space_key(page_id)
-            if space_key not in allowed:
-                _reply(client, channel, thread_ts, neutral)
-                return
-        except Exception:
-            _reply(client, channel, thread_ts, neutral)
-            return
     if mode == "invalid":
-        _reply(client, channel, thread_ts, "Usage: sync, sync <SPACEKEY>, sync page <page ID or URL>, or sync full when enabled.")
+        _reply(client, channel, thread_ts, "Usage: sync or sync <SPACEKEY>.")
         return
-    with _sync_lock:
-        if _sync_in_progress:
-            logger.warning("Manual sync blocked by Slack process lock mode=%s user_id=%s", mode, user_id)
-            _reply(client, channel, thread_ts, "A Confluence sync is already in progress.")
-            return
-        _sync_in_progress = True
     try:
         store = get_vector_store()
-        recent_run_id = store.find_recent_running_run(30)
-        if recent_run_id:
-            logger.warning("Manual sync blocked by recent database run run_id=%s mode=%s", recent_run_id, mode)
-            _reply(client, channel, thread_ts, "A Confluence sync is already in progress.")
-            return
         if not _claim_cooldown(user_id, mode):
             _reply(client, channel, thread_ts, "Manual sync is on cooldown. Please try again shortly.")
             return
-        _reply(client, channel, thread_ts, "Confluence sync started. I will post the summary here when it finishes.")
         if mode == "space":
-            result = sync_space(value or "", trigger="manual")
-        elif mode == "page":
-            result = sync_page(value or "", trigger="page")
+            spaces = [value or ""]
         else:
-            result = sync_all(trigger="manual", full=mode == "full")
-        if result.skipped:
-            logger.warning("Manual sync blocked by ingestion guard reason=%s mode=%s", result.skip_reason, mode)
-        _reply(client, channel, thread_ts, result.summary)
+            spaces = list(get_target_spaces())
+            for source in store.list_sources():
+                if source.get("provider") == "confluence" and source.get("space_key") not in spaces:
+                    spaces.append(str(source["space_key"]).upper())
+        spaces = list(dict.fromkeys(space.upper() for space in spaces if space))
+        if not spaces:
+            _reply(client, channel, thread_ts, "Sync could not be queued because no Confluence spaces are configured.")
+            return
+        request_key = "|".join(sorted(spaces))
+        job, created = store.create_sync_job(spaces, request_key, channel, thread_ts)
+        job_id = str(job["sync_job_id"])
+        if not created:
+            logger.info("Duplicate active manual sync request reused job_id=%s spaces=%s", job_id, spaces)
+            _reply(client, channel, thread_ts, f"A sync for {', '.join(spaces)} is already {job['status']} (job `{job_id}`).")
+            return
+        logger.info("Manual sync job created job_id=%s spaces=%s", job_id, spaces)
+        response = _reply(client, channel, thread_ts, f"*BROK Sync — {', '.join(spaces)}*\nStage: Queued\nStatus: Waiting for the sync worker\nJob: `{job_id}`")
+        message_ts = response.get("ts") if isinstance(response, dict) else None
+        if message_ts:
+            try:
+                store.set_sync_job_message(job["sync_job_id"], message_ts)
+            except Exception:
+                logger.warning("Could not save Slack progress message job_id=%s", job_id, exc_info=True)
     except Exception as exc:
-        logger.warning("Manual sync failed reason=%s", type(exc).__name__)
-        _reply(client, channel, thread_ts, "Confluence sync failed. Please try again later.")
-    finally:
-        with _sync_lock:
-            _sync_in_progress = False
+        logger.error("Manual sync job creation failed reason=%s", type(exc).__name__, exc_info=True)
+        _reply(client, channel, thread_ts, "Confluence sync could not be queued. Please try again later.")
 
 
 def _reply_to_query(
@@ -487,84 +512,14 @@ def _handle_message_event(message: dict[str, Any], client, body: dict[str, Any] 
 
 
 def maybe_schedule_lazy_sync() -> None:
-    """Schedule stale DB-backed incremental sync without blocking Slack delivery."""
-    global _sync_in_progress
-    if os.getenv("ENABLE_AUTOMATIC_SYNC", "false").strip().lower() != "true":
-        logger.info("Automatic sync disabled; skipped lazy scheduled sync")
-        return
-    try:
-        store = get_vector_store()
-        sources = [row for row in store.list_sources() if row.get("provider") == "confluence"]
-    except Exception:
-        logger.warning("Could not check sync freshness")
-        return
-    now = datetime.now(timezone.utc)
-    interval = int(os.getenv("SYNC_INTERVAL_SECONDS", "10800"))
-    configured = set(get_target_spaces())
-    indexed = {str(row.get("space_key", "")).upper(): row for row in sources}
-    target_spaces = configured or set(indexed)
-    stale = not target_spaces or any(space not in indexed for space in target_spaces)
-    stamps = [indexed[space].get("last_synced_at") for space in target_spaces if space in indexed]
-    if any(stamp is None for stamp in stamps):
-        stale = True
-    if stamps and not stale:
-        oldest = min(stamp.astimezone(timezone.utc) for stamp in stamps)
-        stale = (now - oldest).total_seconds() >= interval
-    if not stale:
-        return
-    with _sync_lock:
-        if _sync_in_progress:
-            return
-        _sync_in_progress = True
-
-    def worker() -> None:
-        global _sync_in_progress
-        try:
-            result = sync_all(trigger="scheduled")
-            logger.info("Scheduled sync finished summary=%s", result.summary)
-        except Exception:
-            logger.warning("Scheduled sync failed", exc_info=True)
-        finally:
-            with _sync_lock:
-                _sync_in_progress = False
-
-    try:
-        answer_pool.submit(worker)
-    except RuntimeError:
-        with _sync_lock:
-            _sync_in_progress = False
-        logger.warning("Could not schedule stale sync")
+    """Project A intentionally has no automatic or lazy sync trigger."""
+    logger.info("Automatic sync is disabled in Project A")
 
 
 def schedule_startup_sync():
-    """Schedule initial incremental sync on the background worker pool."""
-    global _sync_in_progress
-    if os.getenv("ENABLE_AUTOMATIC_SYNC", "false").strip().lower() != "true":
-        logger.info("Automatic sync disabled; skipped startup sync")
-        return None
-    with _sync_lock:
-        if _sync_in_progress:
-            return None
-        _sync_in_progress = True
-
-    def worker() -> SyncResult:
-        global _sync_in_progress
-        try:
-            return sync_all(trigger="startup")
-        except Exception:
-            logger.warning("Startup sync failed", exc_info=True)
-            return SyncResult(errors=1)
-        finally:
-            with _sync_lock:
-                _sync_in_progress = False
-
-    try:
-        return answer_pool.submit(worker)
-    except RuntimeError:
-        with _sync_lock:
-            _sync_in_progress = False
-        logger.warning("Could not schedule startup sync")
-        return None
+    """Project A startup only recovers persisted manual jobs; it starts no sync."""
+    logger.info("Automatic startup sync is disabled in Project A")
+    return None
 
 
 def run_ingestion_sync(trigger: str = "manual") -> int:

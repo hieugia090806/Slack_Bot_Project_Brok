@@ -6,6 +6,8 @@ import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
@@ -23,6 +25,14 @@ class ConfluenceRequestError(RuntimeError):
         self.status_code = status_code
 
 
+class ConfluenceOverloadError(ConfluenceRequestError):
+    """A temporary rate-limit or service-overload response to defer durably."""
+
+    def __init__(self, status_code: int, retry_at: datetime) -> None:
+        super().__init__("temporary_overload", status_code)
+        self.retry_at = retry_at
+
+
 class ConfluenceClient:
     """REST v2 page client and REST v1 permission endpoint adapter."""
 
@@ -35,6 +45,8 @@ class ConfluenceClient:
         self.timeout = (5, 20)
         self.max_attempts = 4
         self.last_listing_error: str | None = None
+        self.last_listing_requests = 0
+        self.last_listing_retry_at: datetime | None = None
 
     def _request(self, method: str, path_or_url: str, **kwargs: Any) -> requests.Response:
         """Issue a request with retries for throttling and transient server errors."""
@@ -47,6 +59,22 @@ class ConfluenceClient:
                     raise ConfluenceRequestError("transport_error") from exc
                 time.sleep(min(2 ** attempt, 8))
                 continue
+            if response.status_code in {429, 503}:
+                retry_after = response.headers.get("Retry-After", "")
+                delay = 120.0
+                try:
+                    delay = max(0.0, float(retry_after))
+                except (TypeError, ValueError):
+                    try:
+                        retry_at = parsedate_to_datetime(retry_after)
+                        if retry_at.tzinfo is None:
+                            retry_at = retry_at.replace(tzinfo=timezone.utc)
+                        delay = max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
+                    except (TypeError, ValueError, OverflowError):
+                        pass
+                retry_at = datetime.now(timezone.utc) + timedelta(seconds=delay)
+                logger.warning("Confluence overload status=%d retry_at=%s", response.status_code, retry_at.isoformat())
+                raise ConfluenceOverloadError(response.status_code, retry_at)
             if response.status_code == 429 or response.status_code >= 500:
                 if attempt + 1 == self.max_attempts:
                     raise ConfluenceRequestError("transient_http_error", response.status_code)
@@ -75,6 +103,8 @@ class ConfluenceClient:
         if status not in {"current", "archived"}:
             raise ValueError("status must be current or archived")
         self.last_listing_error = None
+        self.last_listing_requests = 0
+        self.last_listing_retry_at = None
         url = self.base_url + "/api/v2/pages"
         params: dict[str, Any] | None = {"space-id": space_id, "status": status, "limit": 100}
         pages: list[dict[str, Any]] = []
@@ -89,6 +119,8 @@ class ConfluenceClient:
 
         def incomplete(reason: str) -> tuple[list[dict[str, Any]], bool]:
             self.last_listing_error = reason
+            if reason == "listing_deadline_exceeded":
+                self.last_listing_retry_at = datetime.now(timezone.utc) + timedelta(seconds=120)
             logger.warning("Confluence page listing incomplete status=%s reason=%s pages=%d", status, reason, len(pages))
             return pages, False
 
@@ -101,6 +133,7 @@ class ConfluenceClient:
                 if url in seen_urls:
                     return incomplete("repeated_pagination_url")
                 seen_urls.add(url)
+                self.last_listing_requests += 1
                 response = self._request("GET", url, params=params)
                 if time.monotonic() >= deadline:
                     return incomplete("listing_deadline_exceeded")
@@ -118,9 +151,17 @@ class ConfluenceClient:
                 url = urljoin(self.base_url + "/", next_url) if next_url else ""
                 params = None
         except (ConfluenceRequestError, ValueError, KeyError) as exc:
+            if isinstance(exc, ConfluenceOverloadError):
+                self.last_listing_error = str(exc)
+                self.last_listing_retry_at = exc.retry_at
+                raise
             reason = str(exc) or type(exc).__name__
             if isinstance(exc, ConfluenceRequestError) and exc.status_code is not None:
                 reason = f"{reason} (HTTP {exc.status_code})"
+            if isinstance(exc, ConfluenceRequestError):
+                status_code = exc.status_code
+                if status_code is None or status_code in {408, 425, 429} or status_code >= 500:
+                    self.last_listing_retry_at = datetime.now(timezone.utc) + timedelta(seconds=120)
             return incomplete(reason)
         return pages, True
 
