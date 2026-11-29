@@ -420,8 +420,11 @@ def _sync_space_impl(space_key: str, trigger: str = "manual", full: bool = False
     # final status below.  A pending state lets normal processing reach that
     # assignment without masking the embedding-failure abort path.
     run_status = "running"
+    logger.info("Sync started space=%s trigger=%s dry_run=%s", space_key, trigger, dry_run)
     try:
         space_id = client.get_space_id(space_key)
+        listing_started = time.monotonic()
+        logger.info("Confluence page listing started space=%s", space_key)
         current, current_complete = client.list_pages(space_id, "current")
         archived, archived_complete = client.list_pages(space_id, "archived")
         if only_page_id is not None:
@@ -429,6 +432,10 @@ def _sync_space_impl(space_key: str, trigger: str = "manual", full: bool = False
             archived = [page for page in archived if str(page.get("id")) == only_page_id]
             if not current and not archived:
                 raise ConfluenceRequestError("page_not_found")
+        logger.info(
+            "Confluence page listing completed space=%s pages=%d current=%d archived=%d elapsed_seconds=%.2f",
+            space_key, len(current) + len(archived), len(current), len(archived), time.monotonic() - listing_started,
+        )
         listing_complete = current_complete and archived_complete and only_page_id is None
         existing = store.get_documents_for_source(source_id) if source_id is not None else store.get_documents_for_space(space_key)
         restriction_cache: dict[str, bool | None] = {}
@@ -471,6 +478,12 @@ def _sync_space_impl(space_key: str, trigger: str = "manual", full: bool = False
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
                 while page_offset < len(pages):
                     batch = pages[page_offset:page_offset + max_workers]
+                    batch_started = time.monotonic()
+                    chunks_before_batch = result.chunks_upserted
+                    logger.info(
+                        "Page-processing batch started space=%s pages_processed=%d batch_pages=%d total_pages=%d",
+                        space_key, page_offset, len(batch), len(pages),
+                    )
                     futures = {
                         executor.submit(
                             _process_page,
@@ -499,8 +512,13 @@ def _sync_space_impl(space_key: str, trigger: str = "manual", full: bool = False
                             setattr(result, name, getattr(result, name) + getattr(local, name))
                     page_offset += len(batch)
                     checked = min(page_offset, len(pages))
+                    logger.info(
+                        "Page-processing batch completed space=%s pages_processed=%d/%d chunks_upserted=%d elapsed_seconds=%.2f",
+                        space_key, checked, len(pages), result.chunks_upserted - chunks_before_batch,
+                        time.monotonic() - batch_started,
+                    )
                     if checked % 25 < len(batch) or checked == len(pages):
-                        logger.info("Sync progress space=%s checked=%d/%d new=%d changed=%d unchanged=%d errors=%d", space_key, checked, len(pages), result.new, result.changed, result.unchanged, result.errors)
+                        logger.info("Sync progress space=%s checked=%d/%d new=%d changed=%d unchanged=%d chunks=%d errors=%d", space_key, checked, len(pages), result.new, result.changed, result.unchanged, result.chunks_upserted, result.errors)
                     if run_status == "failed":
                         break
 
@@ -539,6 +557,11 @@ def _sync_space_impl(space_key: str, trigger: str = "manual", full: bool = False
         except Exception:
             logger.warning("Could not finish sync run for space=%s", space_key, exc_info=True)
         logger.info("Sync restrictions space=%s restricted=%d unrestricted=%d unknown=%d", space_key, result.restricted, result.unrestricted, result.unknown)
+        logger.info(
+            "Sync finished space=%s status=%s pages_checked=%d new=%d changed=%d unchanged=%d chunks_upserted=%d errors=%d elapsed_seconds=%.2f",
+            space_key, run_status, result.pages_checked, result.new, result.changed, result.unchanged,
+            result.chunks_upserted, result.errors, result.duration,
+        )
 
 
 def sync_space(space_key: str, trigger: str = "manual", full: bool = False, *, store=None, client=None, dry_run: bool = False) -> SyncResult:

@@ -440,9 +440,14 @@ class PostgresVectorStore:
             )
 
     def find_recent_running_run(self, within_minutes: int = 30):
-        """Return any running sync ID; age alone cannot prove its process stopped."""
+        """Return a running sync ID started within the allowed age window."""
         with cursor() as cur:
-            cur.execute("SELECT sync_run_id FROM public.sync_runs WHERE status='running' ORDER BY started_at LIMIT 1")
+            cur.execute(
+                "SELECT sync_run_id FROM public.sync_runs "
+                "WHERE status='running' AND started_at >= now() - (%s * INTERVAL '1 minute') "
+                "ORDER BY started_at LIMIT 1",
+                (within_minutes,),
+            )
             row = cur.fetchone()
             return row["sync_run_id"] if row else None
 
