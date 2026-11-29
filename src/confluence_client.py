@@ -193,55 +193,178 @@ class ConfluenceClient:
         if cache is not None and page_id in cache:
             return cache[page_id]
         chain_cache: dict[str, bool | None] = cache if cache is not None else {}
+        failed_endpoint = f"/rest/api/content/{page_id}/restriction/byOperation/read"
         try:
             current = str(page_id)
             restricted = False
             visited: set[str] = set()
             while current:
                 if current in visited:
+                    chain_cache[str(page_id)] = None
+                    logger.warning(
+                        "Effective restriction lookup incomplete page_id=%s endpoint=%s category=ancestor_cycle",
+                        page_id, f"/api/v2/pages/{current}",
+                    )
                     return None
                 visited.add(current)
                 if current in chain_cache:
                     own = chain_cache[current]
                 else:
+                    failed_endpoint = f"/rest/api/content/{current}/restriction/byOperation/read"
                     own = self._direct_read_restriction(current)
                     chain_cache[current] = own
                 if own is None:
                     chain_cache[str(page_id)] = None
                     return None
                 restricted = restricted or own
+                failed_endpoint = f"/api/v2/pages/{current}"
                 response = self._request("GET", f"/api/v2/pages/{current}")
-                parent = response.json().get("parentId")
-                current = str(parent) if parent else ""
+                page_data = response.json()
+                if not isinstance(page_data, dict):
+                    logger.warning(
+                        "Confluence page response shape unexpected page_id=%s endpoint=%s top_level_type=%s; treating restrictions as unknown",
+                        current, failed_endpoint, type(page_data).__name__,
+                    )
+                    chain_cache[str(page_id)] = None
+                    return None
+                parent = page_data.get("parentId")
+                if parent is not None and (
+                    isinstance(parent, bool)
+                    or not isinstance(parent, (str, int))
+                    or not str(parent).strip()
+                    or (isinstance(parent, int) and parent <= 0)
+                ):
+                    logger.warning(
+                        "Confluence page response shape unexpected page_id=%s endpoint=%s parent_id_type=%s; treating restrictions as unknown",
+                        current, failed_endpoint, type(parent).__name__,
+                    )
+                    chain_cache[str(page_id)] = None
+                    return None
+                current = str(parent).strip() if parent is not None else ""
             chain_cache[str(page_id)] = restricted
             return restricted
-        except (ConfluenceRequestError, ValueError, KeyError, TypeError):
+        except (ConfluenceRequestError, ValueError, KeyError, TypeError) as exc:
             chain_cache[str(page_id)] = None
-            logger.warning("Could not read effective restrictions for page_id=%s; treating as unknown", page_id)
+            cause = exc.__cause__
+            exception_name = type(cause).__name__ if cause is not None else type(exc).__name__
+            if isinstance(exc, ConfluenceRequestError):
+                status_code = exc.status_code
+                safe_error = str(exc)
+            elif isinstance(exc, ValueError):
+                status_code = None
+                safe_error = "invalid_json_or_value"
+            else:
+                status_code = None
+                safe_error = "invalid_response_structure"
+            logger.warning(
+                "Could not read effective restrictions page_id=%s endpoint=%s status=%s exception=%s error=%s; treating as unknown",
+                page_id, urlparse(failed_endpoint).path, status_code or "-", exception_name, safe_error,
+            )
             return None
+
+    @staticmethod
+    def _log_restriction_response_shape(page_id: str, endpoint: str, payload: Any, kind: str, reason: str) -> None:
+        """Log response shape only; never log restriction entries or page content."""
+        top_keys = sorted(str(key) for key in payload) if isinstance(payload, dict) else []
+        restrictions = payload.get("restrictions") if isinstance(payload, dict) else None
+        entry = restrictions.get(kind) if isinstance(restrictions, dict) else None
+        results = entry.get("results") if isinstance(entry, dict) else None
+        logger.warning(
+            "Confluence restriction response shape unexpected page_id=%s endpoint=%s reason=%s "
+            "top_keys=%s restrictions_type=%s %s_present=%s %s_type=%s results_present=%s results_type=%s",
+            page_id, urlparse(endpoint).path, reason, top_keys, type(restrictions).__name__,
+            kind, isinstance(restrictions, dict) and kind in restrictions,
+            kind, type(entry).__name__, isinstance(entry, dict) and "results" in entry,
+            type(results).__name__,
+        )
+
+    def _validated_restriction_next_url(self, endpoint: str, next_link: Any) -> str | None:
+        """Accept only same-origin pagination links for this restriction endpoint."""
+        if not isinstance(next_link, str) or not next_link.strip():
+            return None
+        initial_url = self.base_url + endpoint
+        resolved = urljoin(initial_url, next_link)
+        initial = urlparse(initial_url)
+        candidate = urlparse(resolved)
+        if (
+            candidate.scheme != "https"
+            or candidate.netloc.lower() != initial.netloc.lower()
+            or candidate.path != initial.path
+        ):
+            return None
+        return resolved
 
     def _direct_read_restriction(self, page_id: str) -> bool | None:
         """Read restrictions set directly on one page."""
-        response = self._request("GET", f"/rest/api/content/{page_id}/restriction/byOperation/read", params={"expand": "restrictions.user,restrictions.group"})
+        endpoint = f"/rest/api/content/{page_id}/restriction/byOperation/read"
+        response = self._request("GET", endpoint, params={"expand": "restrictions.user,restrictions.group"})
         payload = response.json()
         restrictions = payload.get("restrictions") if isinstance(payload, dict) else None
         if not isinstance(restrictions, dict):
+            self._log_restriction_response_shape(page_id, endpoint, payload, "user", "missing_restrictions_object")
             return None
-        collections = []
+        # Each collection can have its own pagination chain. Keep the initial
+        # response intact so paging users cannot change where group paging starts.
+        initial_payload = payload
+        initial_restrictions = restrictions
+        outcomes: list[bool | None] = []
         for kind in ("user", "group"):
-            entry = restrictions.get(kind)
+            entry = initial_restrictions.get(kind)
             if not isinstance(entry, dict) or not isinstance(entry.get("results"), list):
+                self._log_restriction_response_shape(page_id, endpoint, initial_payload, kind, "missing_collection_or_results")
                 return None
-            results = entry["results"]
-            if results:
-                return True
-            links = entry.get("_links", {})
-            if entry.get("size", 0) or (isinstance(links, dict) and links.get("next")):
-                # An empty first page cannot prove the operation is unrestricted.
-                return None
-            collections.append(results)
-        users, groups = collections
-        return bool(users or groups)
+            next_entry = entry
+            seen_urls = {self.base_url + endpoint}
+            collection_result: bool | None = None
+            for page_number in range(100):
+                results = next_entry.get("results")
+                if not isinstance(results, list):
+                    self._log_restriction_response_shape(page_id, endpoint, payload, kind, "malformed_results")
+                    collection_result = None
+                    break
+                if results:
+                    collection_result = True
+                    break
+                links = next_entry.get("_links", {})
+                if not isinstance(links, dict):
+                    self._log_restriction_response_shape(page_id, endpoint, payload, kind, "malformed_links")
+                    collection_result = None
+                    break
+                next_link = links.get("next")
+                size = next_entry.get("size", 0)
+                if next_link is None:
+                    if not isinstance(size, int) or size < 0:
+                        self._log_restriction_response_shape(page_id, endpoint, payload, kind, "malformed_size")
+                        collection_result = None
+                    else:
+                        collection_result = None if size else False
+                        if size:
+                            self._log_restriction_response_shape(page_id, endpoint, payload, kind, "incomplete_empty_page")
+                    break
+                next_url = self._validated_restriction_next_url(endpoint, next_link)
+                if next_url is None or next_url in seen_urls:
+                    self._log_restriction_response_shape(page_id, endpoint, payload, kind, "invalid_or_repeated_next_link")
+                    collection_result = None
+                    break
+                if page_number == 99:
+                    self._log_restriction_response_shape(page_id, endpoint, payload, kind, "pagination_limit_exceeded")
+                    collection_result = None
+                    break
+                seen_urls.add(next_url)
+                response = self._request("GET", next_url)
+                payload = response.json()
+                restrictions = payload.get("restrictions") if isinstance(payload, dict) else None
+                next_entry = restrictions.get(kind) if isinstance(restrictions, dict) else None
+                if not isinstance(next_entry, dict):
+                    self._log_restriction_response_shape(page_id, endpoint, payload, kind, "missing_paginated_collection")
+                    collection_result = None
+                    break
+            outcomes.append(collection_result)
+        if any(outcome is True for outcome in outcomes):
+            return True
+        if any(outcome is None for outcome in outcomes):
+            return None
+        return False
 
     @staticmethod
     def parse_page_ref(value: str) -> tuple[str, str | None]:
