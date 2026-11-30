@@ -326,6 +326,16 @@ def _citations(matches: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return citations
 
 
+def _is_no_result_answer(answer: str) -> bool:
+    """Recognize explicit grounded-answer statements that the context lacks an answer."""
+    text = " ".join((answer or "").lower().split())
+    return bool(re.search(
+        r"\b(?:the\s+)?(?:provided\s+)?context\s+(?:does not|doesn't)\s+(?:contain|provide|include)\b"
+        r"|\bi\s+(?:could not|couldn't)\s+find\s+(?:an answer|the answer|relevant information|anything relevant)\b",
+        text,
+    ))
+
+
 def answer_question(
     query: str,
     user_email: str,
@@ -400,7 +410,7 @@ def answer_question(
                     logger.warning("Gemini answer generation unavailable; using authorized extractive fallback", exc_info=True)
                     answer = _local_answer(matches)
                 generated = True
-                if answer != NEUTRAL_ANSWER:
+                if answer != NEUTRAL_ANSWER and not _is_no_result_answer(answer):
                     sources = _citations(matches)
     except StoreUnavailableError:
         logger.error("Knowledge database unavailable")

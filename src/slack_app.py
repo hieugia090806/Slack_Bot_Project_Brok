@@ -263,6 +263,74 @@ def _reply(client, channel: str, thread_ts: str, text: str, sources: list[dict] 
     return response
 
 
+def _finish_loading_reply(client, channel: str, thread_ts: str, loading_ts: str | None, text: str, sources: list[dict]) -> None:
+    """Replace a question's temporary reply, falling back to removal and one final post."""
+    if not loading_ts:
+        try:
+            _reply(client, channel, thread_ts, text, sources)
+        except Exception as exc:
+            logger.warning("Could not post final Slack answer reason=%s", type(exc).__name__)
+        return
+    try:
+        response = client.chat_update(
+            channel=channel, ts=loading_ts, text=text, blocks=build_slack_blocks(text, sources or [])
+        )
+        if hasattr(response, "get") and response.get("ok") is False:
+            raise RuntimeError("Slack message update was not accepted")
+    except Exception as exc:
+        logger.warning("Could not update temporary Slack answer reason=%s", type(exc).__name__)
+        try:
+            client.chat_delete(channel=channel, ts=loading_ts)
+        except Exception as delete_exc:
+            logger.warning("Could not remove temporary Slack answer reason=%s", type(delete_exc).__name__)
+        try:
+            _reply(client, channel, thread_ts, text, sources)
+        except Exception as post_exc:
+            logger.warning("Could not post final Slack answer reason=%s", type(post_exc).__name__)
+    else:
+        try:
+            _mark_thread_participated(channel, thread_ts)
+        except Exception as exc:
+            logger.warning("Could not mark Slack thread participation reason=%s", type(exc).__name__)
+
+
+def _reply_to_help(client, channel: str, thread_ts: str) -> None:
+    text = (
+        "*Brok Help*\n\n"
+        "*Commands*\n"
+        "• `help` — Show these commands and examples.\n"
+        "• `spaces` — List Confluence spaces available to you.\n"
+        "• `sync <SPACEKEY>` — Request a sync for a space you can access.\n\n"
+        "*Examples*\n"
+        "• `List pages from COS40005`\n"
+        "• `Search only COS40005 for member`\n"
+        "• `Who are the project stakeholders?`"
+    )
+    try:
+        _reply(client, channel, thread_ts, text)
+    except Exception as exc:
+        logger.warning("Could not post Brok help reason=%s", type(exc).__name__)
+
+
+def _reply_to_spaces(client, channel: str, thread_ts: str, user_id: str) -> None:
+    """List only the current Slack user's resolved permitted spaces."""
+    try:
+        email = _resolve_email(client, user_id)
+        if not email:
+            text = "I couldn't verify your identity, so I can't list your accessible spaces."
+        else:
+            context = get_permission_service().resolve_request_context(email)
+            spaces = sorted(set(context.allowed_spaces))
+            text = "*Your accessible spaces*\n" + "\n".join(f"• {space}" for space in spaces) if spaces else "No Confluence spaces are available to you."
+    except Exception as exc:
+        logger.warning("Could not resolve accessible spaces reason=%s", type(exc).__name__)
+        text = "I couldn't check your accessible spaces right now. Please try again later."
+    try:
+        _reply(client, channel, thread_ts, text)
+    except Exception as exc:
+        logger.warning("Could not post accessible spaces reason=%s", type(exc).__name__)
+
+
 def _format_operational_status(report: dict[str, Any]) -> str:
     docs, chunks = report["documents"], report["chunks"]
     lines = [
@@ -564,17 +632,37 @@ def _reply_to_query(
     except Exception as exc:
         logger.warning("Slack identity lookup failed reason=%s", type(exc).__name__)
         email = ""
-    thread_context = (
-        _build_thread_context(client, channel, thread_ts, current_ts=current_ts)
-        if is_thread_followup
-        else None
-    )
+    thread_context = None
+    try:
+        if is_thread_followup:
+            thread_context = _build_thread_context(client, channel, thread_ts, current_ts=current_ts)
+    except Exception as exc:
+        logger.warning("Slack thread context lookup failed reason=%s", type(exc).__name__)
+
+    loading_ts = None
+    loading_text = "⏳ Brok is thinking... Searching the knowledge base."
+    try:
+        loading = client.chat_postMessage(
+            channel=channel,
+            thread_ts=thread_ts,
+            text=loading_text,
+            blocks=build_slack_blocks(loading_text, []),
+        )
+        loading_ts = loading.get("ts") if hasattr(loading, "get") else None
+        if not loading_ts:
+            logger.warning("Temporary Slack answer was posted without a readable message timestamp")
+    except Exception as exc:
+        logger.warning("Could not post temporary Slack answer reason=%s", type(exc).__name__)
+
     try:
         result = answer_question(query, email, thread_context=thread_context)
     except Exception:
         logger.warning("Failed to answer Slack query", exc_info=True)
         result = {"answer": "The knowledge base is temporarily unavailable. Please try again later.", "sources": []}
-    _reply(client, channel, thread_ts, result.get("answer", "I couldn't generate a response."), result.get("sources", []))
+    _finish_loading_reply(
+        client, channel, thread_ts, loading_ts,
+        result.get("answer", "I couldn't generate a response."), result.get("sources", []),
+    )
 
 
 def _submit_query(
@@ -593,6 +681,12 @@ def _submit_query(
     current_ts = event.get("ts")
     thread_ts = event.get("thread_ts") or current_ts
     normalized = re.sub(r"^<@[A-Z0-9]+>\s*", "", query.strip(), flags=re.IGNORECASE).strip().lower()
+    if normalized == "help":
+        answer_pool.submit(_reply_to_help, client, channel, thread_ts)
+        return
+    if normalized == "spaces":
+        answer_pool.submit(_reply_to_spaces, client, channel, thread_ts, user_id)
+        return
     if normalized in {"status", "diagnose"}:
         def operational_worker() -> None:
             try:
