@@ -7,7 +7,7 @@ import re
 from typing import Any
 
 _MAX_SECTION_CHARS = 2500
-_MAX_SOURCES = 3
+_MAX_SOURCES = 5
 
 
 def _escape_mrkdwn(text: str) -> str:

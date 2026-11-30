@@ -12,6 +12,7 @@ from src.db import StoreUnavailableError
 from src.embedding import EmbeddingUnavailableError, configured_gemini_keys
 from src.permissions import ConfluenceCloudChecker, PermissionContext, get_permission_service
 from src.sanitization import sanitize_and_mask
+from src.space_config import get_target_spaces
 from src.vector_store import get_vector_store
 
 logger = logging.getLogger(__name__)
@@ -164,6 +165,50 @@ def _add_source_guidance(query: str, allowed_spaces: list[str], store) -> str:
     return f"{query}\nRelevant source descriptions for retrieval guidance only: {' | '.join(guidance)}"
 
 
+def _explicit_space_scope(query: str, store) -> str | None:
+    """Return a configured space key only when the query clearly scopes search to it."""
+    space_keys = {space.upper() for space in get_target_spaces()}
+    try:
+        space_keys.update(
+            str(source.get("space_key") or "").strip().upper()
+            for source in store.list_sources()
+            if source.get("provider") == "confluence" and source.get("space_key")
+        )
+    except Exception:
+        logger.info("Source list unavailable; explicit scope detection uses configured spaces only")
+    if not space_keys:
+        return None
+
+    scope_patterns = (
+        r"\b(?:search|find|list)\s+(?:only\s+)?{key}\b(?:\s+only\b)?",
+        r"\b(?:search|find|list)\s+(?:pages?\s+)?(?:in|from)\s+{key}\b",
+        r"\bonly\s+(?:in\s+)?{key}\b",
+    )
+    for space_key in sorted(space_keys, key=len, reverse=True):
+        key_pattern = re.escape(space_key)
+        if any(re.search(pattern.format(key=key_pattern), query, re.IGNORECASE) for pattern in scope_patterns):
+            return space_key
+    return None
+
+
+def _select_context_chunks(chunks: list[dict[str, Any]], top_k: int, page_limit: int = 5) -> list[dict[str, Any]]:
+    """Favor distinct pages, then fill remaining slots in original rank order."""
+    selected_indices: set[int] = set()
+    seen_pages: set[str] = set()
+    for index, chunk in enumerate(chunks):
+        page_id = _chunk_page_id(chunk)
+        if page_id and page_id not in seen_pages:
+            seen_pages.add(page_id)
+            selected_indices.add(index)
+            if len(seen_pages) == page_limit:
+                break
+    for index in range(len(chunks)):
+        if len(selected_indices) >= top_k:
+            break
+        selected_indices.add(index)
+    return [chunks[index] for index in sorted(selected_indices)[:top_k]]
+
+
 def _gemini_answer(
     query: str,
     matches: list[dict[str, Any]],
@@ -262,7 +307,7 @@ def _write_query_log(email: str, question: str, answer: str, retrieved: int, sou
 
 
 def _citations(matches: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Build up to three de-duplicated citations with document identity."""
+    """Build up to five de-duplicated citations from pages in the answer context."""
     citations = []
     seen: set[str] = set()
     for match in matches:
@@ -276,7 +321,7 @@ def _citations(matches: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "space": metadata.get("space_key", "Confluence"), "space_key": metadata.get("space_key"),
             "page_id": page_id, "document_id": metadata.get("document_id"),
         })
-        if len(citations) == 3:
+        if len(citations) == 5:
             break
     return citations
 
@@ -325,15 +370,19 @@ def answer_question(
         else:
             search_query = _build_retrieval_query(clean, thread_context)
             store = get_vector_store()
-            search_query = _add_source_guidance(search_query, context.allowed_spaces, store)
+            requested_space = _explicit_space_scope(clean, store)
+            search_spaces = context.allowed_spaces
+            if requested_space is not None:
+                search_spaces = [space for space in context.allowed_spaces if space.upper() == requested_space]
+            search_query = _add_source_guidance(search_query, search_spaces, store)
             fetch_count = int(os.getenv("RAG_FETCH_K", "50"))
-            raw = store.search(search_query, top_k=fetch_count, allowed_spaces=context.allowed_spaces)
+            raw = store.search(search_query, top_k=fetch_count, allowed_spaces=search_spaces)
             retrieved = len(raw)
             logger.warning("RAG raw hybrid search path=%s", getattr(store, "last_search_path", "unknown"))
             _log_retrieval_candidates("raw_search", raw)
             permitted = service.filter_chunks(context, raw)
             final_top_k = int(os.getenv("RAG_TOP_K", "7"))
-            matches = permitted[:final_top_k]
+            matches = _select_context_chunks(permitted, final_top_k)
             target_permitted = any(_chunk_page_id(item) == _DIAGNOSTIC_PAGE_ID for item in permitted)
             target_selected = any(_chunk_page_id(item) == _DIAGNOSTIC_PAGE_ID for item in matches)
             logger.warning(
