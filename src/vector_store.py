@@ -53,7 +53,10 @@ class InMemoryVectorStore:
             self.rows.extend(chunks)
         return len(chunks)
 
-    def search(self, query_text: str, top_k: int = 7, allowed_spaces: list[str] | None = None) -> list[dict[str, Any]]:
+    def search(
+        self, query_text: str, top_k: int = 7, allowed_spaces: list[str] | None = None,
+        lexical_query_text: str | None = None,
+    ) -> list[dict[str, Any]]:
         """Return local cosine-ranked chunks restricted to allowed spaces."""
         if not allowed_spaces:
             return []
@@ -697,16 +700,20 @@ class PostgresVectorStore:
             self.last_query_log_written = False
             logger.warning("Query audit logging failed", exc_info=True)
 
-    def search(self, query_text: str, top_k: int = 7, allowed_spaces: list[str] | None = None) -> list[dict[str, Any]]:
+    def search(
+        self, query_text: str, top_k: int = 7, allowed_spaces: list[str] | None = None,
+        lexical_query_text: str | None = None,
+    ) -> list[dict[str, Any]]:
         """Run hybrid RPC retrieval, using equivalent inline SQL only if RPC is absent."""
         if top_k <= 0 or not allowed_spaces:
             return []
         vector = _vector_literal(generate_embeddings([query_text], "RETRIEVAL_QUERY")[0])
+        lexical_query = lexical_query_text if lexical_query_text else query_text
         try:
             with cursor() as cur:
                 cur.execute(
                     "SELECT content,metadata,score FROM public.match_documents_hybrid(%s::vector,%s::text,%s::integer,%s::text[])",
-                    (vector, query_text, int(top_k), allowed_spaces),
+                    (vector, lexical_query, int(top_k), allowed_spaces),
                 )
                 rows = cur.fetchall()
             self.last_search_path = "rpc"
@@ -724,7 +731,7 @@ class PostgresVectorStore:
                     "FROM public.document_chunks c JOIN public.documents d ON d.document_id=c.document_id "
                     "WHERE c.space_key=ANY(%s::text[]) AND d.lifecycle_status='active' AND c.embedding IS NOT NULL "
                     "ORDER BY score DESC LIMIT %s",
-                    (vector, query_text, allowed_spaces, int(top_k)),
+                    (vector, lexical_query, allowed_spaces, int(top_k)),
                 )
                 rows = cur.fetchall()
         results = []

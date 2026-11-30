@@ -129,6 +129,36 @@ def _build_retrieval_query(clean_query: str, thread_context: list[dict[str, str]
     return f"{clean_query} {' '.join(reversed(prior))}"
 
 
+_DISCOVERY_QUERY = re.compile(
+    r"^\s*(?:find|search|look\s+for|list|show|locate)\s+(?:for\s+)?"
+    r"(?:(?:(?:all|any|the)\s+)*(?:pages?|documents?|docs?|records?|entries)\s+"
+    r"(?:(?:that\s+)?(?:mentions?|mentioning|contains?|containing|includes?|including|about|related\s+to)\s+)?"
+    r"|(?:that\s+)?(?:mentions?|mentioning|contains?|containing|includes?|including|about|related\s+to)\s+"
+    r"|(?:the\s+)?(?:member|person|individual|employee|user)\s+(?:(?:named|called)\s+)?)"
+    r"(?:(?:the\s+)?(?:member|person|individual|employee|user)\s+(?:(?:named|called)\s+)?)?"
+    r"(?P<subject>[\w][\w\s&./:+#'-]*?)\s*[?.!]*\s*$",
+    re.IGNORECASE,
+)
+_GENERIC_DISCOVERY_TERMS = {
+    "a", "all", "an", "any", "about", "document", "documents", "entry", "entries",
+    "find", "for", "include", "includes", "including", "list", "mention", "mentions",
+    "mentioning", "page", "pages", "person", "record", "records", "search", "show",
+    "it", "that", "the", "these", "this", "those", "to", "user", "with",
+}
+
+
+def _extract_lexical_query(query: str) -> str | None:
+    """Extract a subject phrase only from clearly phrased discovery requests."""
+    match = _DISCOVERY_QUERY.fullmatch((query or "").strip())
+    if not match:
+        return None
+    subject = " ".join(match.group("subject").strip(" \t\r\n.,!?;:").split())
+    terms = re.findall(r"[\w]+", subject.lower())
+    if not subject or not any(term not in _GENERIC_DISCOVERY_TERMS and len(term) > 1 for term in terms):
+        return None
+    return subject
+
+
 def _add_source_guidance(query: str, allowed_spaces: list[str], store) -> str:
     """Append descriptions of lexically relevant allowed sources for retrieval only."""
     query_terms = {
@@ -386,7 +416,14 @@ def answer_question(
                 search_spaces = [space for space in context.allowed_spaces if space.upper() == requested_space]
             search_query = _add_source_guidance(search_query, search_spaces, store)
             fetch_count = int(os.getenv("RAG_FETCH_K", "50"))
-            raw = store.search(search_query, top_k=fetch_count, allowed_spaces=search_spaces)
+            lexical_query = _extract_lexical_query(clean)
+            if lexical_query:
+                raw = store.search(
+                    search_query, top_k=fetch_count, allowed_spaces=search_spaces,
+                    lexical_query_text=lexical_query,
+                )
+            else:
+                raw = store.search(search_query, top_k=fetch_count, allowed_spaces=search_spaces)
             retrieved = len(raw)
             logger.warning("RAG raw hybrid search path=%s", getattr(store, "last_search_path", "unknown"))
             _log_retrieval_candidates("raw_search", raw)
