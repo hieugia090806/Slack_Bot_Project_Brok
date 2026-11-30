@@ -46,9 +46,10 @@ def _log_retrieval_candidates(stage: str, chunks: list[dict[str, Any]]) -> None:
             "score": chunk.get("score"),
         })
     target_present = any(_chunk_page_id(chunk) == _DIAGNOSTIC_PAGE_ID for chunk in chunks)
+    candidates.sort(key=lambda candidate: candidate["score"] if isinstance(candidate["score"], (int, float)) else float("-inf"), reverse=True)
     logger.warning(
         "RAG retrieval stage=%s candidate_count=%d target_page_id=%s target_present=%s candidates=%s",
-        stage, len(candidates), _DIAGNOSTIC_PAGE_ID, target_present, candidates,
+        stage, len(candidates), _DIAGNOSTIC_PAGE_ID, target_present, candidates[:5],
     )
 
 
