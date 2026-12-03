@@ -1,0 +1,1776 @@
+{
+  "run_id": "20261203T170051_360384Z",
+  "generated_at_utc": "2026-12-03T17:00:55.021162+00:00",
+  "selected_categories": [
+    "capstone"
+  ],
+  "evaluation_definition": {
+    "benchmark": "capstone",
+    "capstone_cases": 11,
+    "capstone_weights": {
+      "knowledge_answers": 0.7,
+      "knowledge_absent": 0.15,
+      "authorized_identity": 0.15
+    },
+    "accuracy_relevance": {
+      "cases": 40,
+      "weight": 0.4
+    },
+    "kb_freshness": {
+      "cases": 30,
+      "weight": 0.3
+    },
+    "access_control": {
+      "cases": 30,
+      "weight": 0.3,
+      "authorized_cases": 15,
+      "genuine_denied_candidate_cases": 0,
+      "synthetic_control_cases": 15
+    },
+    "access_control_note": "With TEST_DENIED_EMAIL configured, 10 denial-side slots are candidates and 5 remain synthetic controls; without it, all 15 denial-side slots are synthetic controls."
+  },
+  "summary": {
+    "planned_cases": 11,
+    "executed_cases": 11,
+    "completed_cases": 11,
+    "cases_passed": 0,
+    "cases_failed": 0,
+    "infrastructure_errors": 0,
+    "permission_preflight_failures": 11,
+    "configuration_errors": 0,
+    "runtime_errors": 0,
+    "timeouts": 0,
+    "excluded_cases": 0,
+    "coverage_percent": 100.0,
+    "weighted_score": 0.0,
+    "benchmark_name": "curated_capstone_readiness",
+    "benchmark_note": "Points are awarded only for passed planned cases. Failures, timeouts, and infrastructure errors earn zero; configuration/excluded cases remain visible and earn zero. Partial --limit runs have no score."
+  },
+  "categories": [
+    {
+      "name": "1. Capstone: Grounded answers and citations",
+      "total": 8,
+      "executed": 8,
+      "completed": 8,
+      "passed": 0,
+      "failed": 0,
+      "control_passed": 0,
+      "control_failed": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "config_errors": 0,
+      "infrastructure_errors": 0,
+      "preflight_failures": 8,
+      "excluded": 0,
+      "evaluated": 0,
+      "observed_percent": null,
+      "coverage_percent": 100.0,
+      "attempt_coverage_percent": 100.0,
+      "percent": null,
+      "score_eligible": false,
+      "score_eligibility_reasons": [
+        "permission_preflight_failures"
+      ],
+      "acl_score_blockers": 0,
+      "failures": [
+        "[1] Who is the industry mentor for COS40005? -> PERMISSION PREFLIGHT: account_unresolved",
+        "[2] Who is the project client for Group 7? -> PERMISSION PREFLIGHT: account_unresolved",
+        "[3] Summarize the Project Charter and Scope. -> PERMISSION PREFLIGHT: account_unresolved",
+        "[4] What rules apply to Meetings and Communication? -> PERMISSION PREFLIGHT: account_unresolved",
+        "[5] Describe Architecture and Technical Design. -> PERMISSION PREFLIGHT: account_unresolved",
+        "[6] What is in Risks, Decisions and Change Control? -> PERMISSION PREFLIGHT: account_unresolved",
+        "[7] What is the core access control rule in Role Design Proposal v2.0? -> PERMISSION PREFLIGHT: account_unresolved",
+        "[8] How does Self-Healing work in Katalon Studio? -> PERMISSION PREFLIGHT: account_unresolved"
+      ],
+      "reason_counts": {
+        "account_unresolved": 8
+      },
+      "subtag_stats": {},
+      "latency_stats": {
+        "count": 0,
+        "average": null,
+        "median": null,
+        "p90": null,
+        "p95": null,
+        "minimum": null,
+        "maximum": null,
+        "over_5_seconds": 0,
+        "over_10_seconds": 0,
+        "over_15_seconds": 0
+      },
+      "quality_latency_stats": {
+        "count": 0,
+        "average": null,
+        "median": null,
+        "p90": null,
+        "p95": null,
+        "minimum": null,
+        "maximum": null,
+        "over_5_seconds": 0,
+        "over_10_seconds": 0,
+        "over_15_seconds": 0
+      },
+      "avg_sources": null,
+      "space_hits": {},
+      "case_types": {
+        "unique": 8
+      },
+      "lifecycle_checks": 0,
+      "active_lifecycle_checks": 0,
+      "configuration_error_cases": [],
+      "case_diagnostics": [
+        {
+          "case_number": 1,
+          "case_type": "unique",
+          "stages": {
+            "permission": {
+              "status": "resolved",
+              "decision_path": "cache",
+              "allowed_space_count": 6
+            },
+            "raw_search": "not reached",
+            "permission_filter": "not reached",
+            "top_k": "not reached",
+            "citations": "not reached",
+            "answer_kind": "not reached",
+            "citations_generated": false,
+            "rag_internal_permission_diagnostics_available": false,
+            "preflight": {
+              "status": "resolved",
+              "decision_path": "cache",
+              "account_id_resolved": false,
+              "allowed_space_count": 6,
+              "lookup_strategies": [
+                {
+                  "name": "confluence_groups",
+                  "status": "unavailable"
+                },
+                {
+                  "name": "atlassian_org",
+                  "status": "unavailable"
+                },
+                {
+                  "name": "jira",
+                  "status": "unavailable"
+                }
+              ],
+              "identity_category": "AUTHORIZED_IDENTITY",
+              "denied_test_email_present": false,
+              "confluence_fields_present": {
+                "url": true,
+                "username": true,
+                "token": true
+              }
+            }
+          }
+        },
+        {
+          "case_number": 2,
+          "case_type": "unique",
+          "stages": {
+            "permission": {
+              "status": "resolved",
+              "decision_path": "cache",
+              "allowed_space_count": 6
+            },
+            "raw_search": "not reached",
+            "permission_filter": "not reached",
+            "top_k": "not reached",
+            "citations": "not reached",
+            "answer_kind": "not reached",
+            "citations_generated": false,
+            "rag_internal_permission_diagnostics_available": false,
+            "preflight": {
+              "status": "resolved",
+              "decision_path": "cache",
+              "account_id_resolved": false,
+              "allowed_space_count": 6,
+              "lookup_strategies": [
+                {
+                  "name": "confluence_groups",
+                  "status": "unavailable"
+                },
+                {
+                  "name": "atlassian_org",
+                  "status": "unavailable"
+                },
+                {
+                  "name": "jira",
+                  "status": "unavailable"
+                }
+              ],
+              "identity_category": "AUTHORIZED_IDENTITY",
+              "denied_test_email_present": false,
+              "confluence_fields_present": {
+                "url": true,
+                "username": true,
+                "token": true
+              }
+            }
+          }
+        },
+        {
+          "case_number": 3,
+          "case_type": "unique",
+          "stages": {
+            "permission": {
+              "status": "resolved",
+              "decision_path": "cache",
+              "allowed_space_count": 6
+            },
+            "raw_search": "not reached",
+            "permission_filter": "not reached",
+            "top_k": "not reached",
+            "citations": "not reached",
+            "answer_kind": "not reached",
+            "citations_generated": false,
+            "rag_internal_permission_diagnostics_available": false,
+            "preflight": {
+              "status": "resolved",
+              "decision_path": "cache",
+              "account_id_resolved": false,
+              "allowed_space_count": 6,
+              "lookup_strategies": [
+                {
+                  "name": "confluence_groups",
+                  "status": "unavailable"
+                },
+                {
+                  "name": "atlassian_org",
+                  "status": "unavailable"
+                },
+                {
+                  "name": "jira",
+                  "status": "unavailable"
+                }
+              ],
+              "identity_category": "AUTHORIZED_IDENTITY",
+              "denied_test_email_present": false,
+              "confluence_fields_present": {
+                "url": true,
+                "username": true,
+                "token": true
+              }
+            }
+          }
+        },
+        {
+          "case_number": 4,
+          "case_type": "unique",
+          "stages": {
+            "permission": {
+              "status": "resolved",
+              "decision_path": "cache",
+              "allowed_space_count": 6
+            },
+            "raw_search": "not reached",
+            "permission_filter": "not reached",
+            "top_k": "not reached",
+            "citations": "not reached",
+            "answer_kind": "not reached",
+            "citations_generated": false,
+            "rag_internal_permission_diagnostics_available": false,
+            "preflight": {
+              "status": "resolved",
+              "decision_path": "cache",
+              "account_id_resolved": false,
+              "allowed_space_count": 6,
+              "lookup_strategies": [
+                {
+                  "name": "confluence_groups",
+                  "status": "unavailable"
+                },
+                {
+                  "name": "atlassian_org",
+                  "status": "unavailable"
+                },
+                {
+                  "name": "jira",
+                  "status": "unavailable"
+                }
+              ],
+              "identity_category": "AUTHORIZED_IDENTITY",
+              "denied_test_email_present": false,
+              "confluence_fields_present": {
+                "url": true,
+                "username": true,
+                "token": true
+              }
+            }
+          }
+        },
+        {
+          "case_number": 5,
+          "case_type": "unique",
+          "stages": {
+            "permission": {
+              "status": "resolved",
+              "decision_path": "cache",
+              "allowed_space_count": 6
+            },
+            "raw_search": "not reached",
+            "permission_filter": "not reached",
+            "top_k": "not reached",
+            "citations": "not reached",
+            "answer_kind": "not reached",
+            "citations_generated": false,
+            "rag_internal_permission_diagnostics_available": false,
+            "preflight": {
+              "status": "resolved",
+              "decision_path": "cache",
+              "account_id_resolved": false,
+              "allowed_space_count": 6,
+              "lookup_strategies": [
+                {
+                  "name": "confluence_groups",
+                  "status": "unavailable"
+                },
+                {
+                  "name": "atlassian_org",
+                  "status": "unavailable"
+                },
+                {
+                  "name": "jira",
+                  "status": "unavailable"
+                }
+              ],
+              "identity_category": "AUTHORIZED_IDENTITY",
+              "denied_test_email_present": false,
+              "confluence_fields_present": {
+                "url": true,
+                "username": true,
+                "token": true
+              }
+            }
+          }
+        },
+        {
+          "case_number": 6,
+          "case_type": "unique",
+          "stages": {
+            "permission": {
+              "status": "resolved",
+              "decision_path": "cache",
+              "allowed_space_count": 6
+            },
+            "raw_search": "not reached",
+            "permission_filter": "not reached",
+            "top_k": "not reached",
+            "citations": "not reached",
+            "answer_kind": "not reached",
+            "citations_generated": false,
+            "rag_internal_permission_diagnostics_available": false,
+            "preflight": {
+              "status": "resolved",
+              "decision_path": "cache",
+              "account_id_resolved": false,
+              "allowed_space_count": 6,
+              "lookup_strategies": [
+                {
+                  "name": "confluence_groups",
+                  "status": "unavailable"
+                },
+                {
+                  "name": "atlassian_org",
+                  "status": "unavailable"
+                },
+                {
+                  "name": "jira",
+                  "status": "unavailable"
+                }
+              ],
+              "identity_category": "AUTHORIZED_IDENTITY",
+              "denied_test_email_present": false,
+              "confluence_fields_present": {
+                "url": true,
+                "username": true,
+                "token": true
+              }
+            }
+          }
+        },
+        {
+          "case_number": 7,
+          "case_type": "unique",
+          "stages": {
+            "permission": {
+              "status": "resolved",
+              "decision_path": "cache",
+              "allowed_space_count": 6
+            },
+            "raw_search": "not reached",
+            "permission_filter": "not reached",
+            "top_k": "not reached",
+            "citations": "not reached",
+            "answer_kind": "not reached",
+            "citations_generated": false,
+            "rag_internal_permission_diagnostics_available": false,
+            "preflight": {
+              "status": "resolved",
+              "decision_path": "cache",
+              "account_id_resolved": false,
+              "allowed_space_count": 6,
+              "lookup_strategies": [
+                {
+                  "name": "confluence_groups",
+                  "status": "unavailable"
+                },
+                {
+                  "name": "atlassian_org",
+                  "status": "unavailable"
+                },
+                {
+                  "name": "jira",
+                  "status": "unavailable"
+                }
+              ],
+              "identity_category": "AUTHORIZED_IDENTITY",
+              "denied_test_email_present": false,
+              "confluence_fields_present": {
+                "url": true,
+                "username": true,
+                "token": true
+              }
+            }
+          }
+        },
+        {
+          "case_number": 8,
+          "case_type": "unique",
+          "stages": {
+            "permission": {
+              "status": "resolved",
+              "decision_path": "cache",
+              "allowed_space_count": 6
+            },
+            "raw_search": "not reached",
+            "permission_filter": "not reached",
+            "top_k": "not reached",
+            "citations": "not reached",
+            "answer_kind": "not reached",
+            "citations_generated": false,
+            "rag_internal_permission_diagnostics_available": false,
+            "preflight": {
+              "status": "resolved",
+              "decision_path": "cache",
+              "account_id_resolved": false,
+              "allowed_space_count": 6,
+              "lookup_strategies": [
+                {
+                  "name": "confluence_groups",
+                  "status": "unavailable"
+                },
+                {
+                  "name": "atlassian_org",
+                  "status": "unavailable"
+                },
+                {
+                  "name": "jira",
+                  "status": "unavailable"
+                }
+              ],
+              "identity_category": "AUTHORIZED_IDENTITY",
+              "denied_test_email_present": false,
+              "confluence_fields_present": {
+                "url": true,
+                "username": true,
+                "token": true
+              }
+            }
+          }
+        }
+      ],
+      "case_results": [
+        {
+          "case_number": 1,
+          "category": "1. Capstone: Grounded answers and citations",
+          "query": "Who is the industry mentor for COS40005?",
+          "case_type": "unique",
+          "expected_keywords": [
+            "phat",
+            "mentor"
+          ],
+          "expected_current_signals": [],
+          "expected_source_spaces": [
+            "COS40005"
+          ],
+          "expected_access": "",
+          "identity_category": "",
+          "acl_case_kind": "",
+          "identity_resolution_status": null,
+          "account_id_resolved": null,
+          "allowed_space_count": null,
+          "pass": false,
+          "classification": "permission_preflight_failure",
+          "failure_reason": "account_unresolved",
+          "source_count": 0,
+          "citation_count": 0,
+          "invalid_citation_count": 0,
+          "citations_returned": false,
+          "request_attempted": false,
+          "answer_summary": "not requested: permission preflight did not pass",
+          "cited_documents": [],
+          "retrieved_spaces": [],
+          "keyword_match": false,
+          "expected_space_match": false,
+          "answer_baseline_match": null,
+          "document_ids_available": null,
+          "citations_active": null,
+          "lifecycle_checked": null,
+          "stale_title_marker": null,
+          "stale_content_detected": null,
+          "lifecycle_lookup_time_seconds": null,
+          "citation_validation": null,
+          "preflight": {
+            "status": "resolved",
+            "decision_path": "cache",
+            "account_id_resolved": false,
+            "allowed_space_count": 6,
+            "lookup_strategies": [
+              {
+                "name": "confluence_groups",
+                "status": "unavailable"
+              },
+              {
+                "name": "atlassian_org",
+                "status": "unavailable"
+              },
+              {
+                "name": "jira",
+                "status": "unavailable"
+              }
+            ],
+            "identity_category": "AUTHORIZED_IDENTITY",
+            "denied_test_email_present": false,
+            "confluence_fields_present": {
+              "url": true,
+              "username": true,
+              "token": true
+            }
+          },
+          "stage_diagnostics": {
+            "permission": {
+              "status": "resolved",
+              "decision_path": "cache",
+              "allowed_space_count": 6
+            },
+            "raw_search": "not reached",
+            "permission_filter": "not reached",
+            "top_k": "not reached",
+            "citations": "not reached",
+            "answer_kind": "not reached",
+            "citations_generated": false
+          },
+          "rag_internal_diagnostics_available": false,
+          "detail": "answer evaluation could not reach a resolved permission path",
+          "response_time_seconds": null,
+          "case_elapsed_seconds": 1.656,
+          "timeout_operation": null,
+          "timeout_deadline_seconds": null,
+          "timeout_elapsed_seconds": null,
+          "scored": false
+        },
+        {
+          "case_number": 2,
+          "category": "1. Capstone: Grounded answers and citations",
+          "query": "Who is the project client for Group 7?",
+          "case_type": "unique",
+          "expected_keywords": [
+            "katalon",
+            "client"
+          ],
+          "expected_current_signals": [],
+          "expected_source_spaces": [
+            "COS40005"
+          ],
+          "expected_access": "",
+          "identity_category": "",
+          "acl_case_kind": "",
+          "identity_resolution_status": null,
+          "account_id_resolved": null,
+          "allowed_space_count": null,
+          "pass": false,
+          "classification": "permission_preflight_failure",
+          "failure_reason": "account_unresolved",
+          "source_count": 0,
+          "citation_count": 0,
+          "invalid_citation_count": 0,
+          "citations_returned": false,
+          "request_attempted": false,
+          "answer_summary": "not requested: permission preflight did not pass",
+          "cited_documents": [],
+          "retrieved_spaces": [],
+          "keyword_match": false,
+          "expected_space_match": false,
+          "answer_baseline_match": null,
+          "document_ids_available": null,
+          "citations_active": null,
+          "lifecycle_checked": null,
+          "stale_title_marker": null,
+          "stale_content_detected": null,
+          "lifecycle_lookup_time_seconds": null,
+          "citation_validation": null,
+          "preflight": {
+            "status": "resolved",
+            "decision_path": "cache",
+            "account_id_resolved": false,
+            "allowed_space_count": 6,
+            "lookup_strategies": [
+              {
+                "name": "confluence_groups",
+                "status": "unavailable"
+              },
+              {
+                "name": "atlassian_org",
+                "status": "unavailable"
+              },
+              {
+                "name": "jira",
+                "status": "unavailable"
+              }
+            ],
+            "identity_category": "AUTHORIZED_IDENTITY",
+            "denied_test_email_present": false,
+            "confluence_fields_present": {
+              "url": true,
+              "username": true,
+              "token": true
+            }
+          },
+          "stage_diagnostics": {
+            "permission": {
+              "status": "resolved",
+              "decision_path": "cache",
+              "allowed_space_count": 6
+            },
+            "raw_search": "not reached",
+            "permission_filter": "not reached",
+            "top_k": "not reached",
+            "citations": "not reached",
+            "answer_kind": "not reached",
+            "citations_generated": false
+          },
+          "rag_internal_diagnostics_available": false,
+          "detail": "answer evaluation could not reach a resolved permission path",
+          "response_time_seconds": null,
+          "case_elapsed_seconds": 0.0,
+          "timeout_operation": null,
+          "timeout_deadline_seconds": null,
+          "timeout_elapsed_seconds": null,
+          "scored": false
+        },
+        {
+          "case_number": 3,
+          "category": "1. Capstone: Grounded answers and citations",
+          "query": "Summarize the Project Charter and Scope.",
+          "case_type": "unique",
+          "expected_keywords": [
+            "charter",
+            "scope",
+            "rag",
+            "slack"
+          ],
+          "expected_current_signals": [],
+          "expected_source_spaces": [
+            "COS40005"
+          ],
+          "expected_access": "",
+          "identity_category": "",
+          "acl_case_kind": "",
+          "identity_resolution_status": null,
+          "account_id_resolved": null,
+          "allowed_space_count": null,
+          "pass": false,
+          "classification": "permission_preflight_failure",
+          "failure_reason": "account_unresolved",
+          "source_count": 0,
+          "citation_count": 0,
+          "invalid_citation_count": 0,
+          "citations_returned": false,
+          "request_attempted": false,
+          "answer_summary": "not requested: permission preflight did not pass",
+          "cited_documents": [],
+          "retrieved_spaces": [],
+          "keyword_match": false,
+          "expected_space_match": false,
+          "answer_baseline_match": null,
+          "document_ids_available": null,
+          "citations_active": null,
+          "lifecycle_checked": null,
+          "stale_title_marker": null,
+          "stale_content_detected": null,
+          "lifecycle_lookup_time_seconds": null,
+          "citation_validation": null,
+          "preflight": {
+            "status": "resolved",
+            "decision_path": "cache",
+            "account_id_resolved": false,
+            "allowed_space_count": 6,
+            "lookup_strategies": [
+              {
+                "name": "confluence_groups",
+                "status": "unavailable"
+              },
+              {
+                "name": "atlassian_org",
+                "status": "unavailable"
+              },
+              {
+                "name": "jira",
+                "status": "unavailable"
+              }
+            ],
+            "identity_category": "AUTHORIZED_IDENTITY",
+            "denied_test_email_present": false,
+            "confluence_fields_present": {
+              "url": true,
+              "username": true,
+              "token": true
+            }
+          },
+          "stage_diagnostics": {
+            "permission": {
+              "status": "resolved",
+              "decision_path": "cache",
+              "allowed_space_count": 6
+            },
+            "raw_search": "not reached",
+            "permission_filter": "not reached",
+            "top_k": "not reached",
+            "citations": "not reached",
+            "answer_kind": "not reached",
+            "citations_generated": false
+          },
+          "rag_internal_diagnostics_available": false,
+          "detail": "answer evaluation could not reach a resolved permission path",
+          "response_time_seconds": null,
+          "case_elapsed_seconds": 0.0,
+          "timeout_operation": null,
+          "timeout_deadline_seconds": null,
+          "timeout_elapsed_seconds": null,
+          "scored": false
+        },
+        {
+          "case_number": 4,
+          "category": "1. Capstone: Grounded answers and citations",
+          "query": "What rules apply to Meetings and Communication?",
+          "case_type": "unique",
+          "expected_keywords": [
+            "meeting",
+            "decision",
+            "evidence",
+            "channel"
+          ],
+          "expected_current_signals": [],
+          "expected_source_spaces": [
+            "COS40005"
+          ],
+          "expected_access": "",
+          "identity_category": "",
+          "acl_case_kind": "",
+          "identity_resolution_status": null,
+          "account_id_resolved": null,
+          "allowed_space_count": null,
+          "pass": false,
+          "classification": "permission_preflight_failure",
+          "failure_reason": "account_unresolved",
+          "source_count": 0,
+          "citation_count": 0,
+          "invalid_citation_count": 0,
+          "citations_returned": false,
+          "request_attempted": false,
+          "answer_summary": "not requested: permission preflight did not pass",
+          "cited_documents": [],
+          "retrieved_spaces": [],
+          "keyword_match": false,
+          "expected_space_match": false,
+          "answer_baseline_match": null,
+          "document_ids_available": null,
+          "citations_active": null,
+          "lifecycle_checked": null,
+          "stale_title_marker": null,
+          "stale_content_detected": null,
+          "lifecycle_lookup_time_seconds": null,
+          "citation_validation": null,
+          "preflight": {
+            "status": "resolved",
+            "decision_path": "cache",
+            "account_id_resolved": false,
+            "allowed_space_count": 6,
+            "lookup_strategies": [
+              {
+                "name": "confluence_groups",
+                "status": "unavailable"
+              },
+              {
+                "name": "atlassian_org",
+                "status": "unavailable"
+              },
+              {
+                "name": "jira",
+                "status": "unavailable"
+              }
+            ],
+            "identity_category": "AUTHORIZED_IDENTITY",
+            "denied_test_email_present": false,
+            "confluence_fields_present": {
+              "url": true,
+              "username": true,
+              "token": true
+            }
+          },
+          "stage_diagnostics": {
+            "permission": {
+              "status": "resolved",
+              "decision_path": "cache",
+              "allowed_space_count": 6
+            },
+            "raw_search": "not reached",
+            "permission_filter": "not reached",
+            "top_k": "not reached",
+            "citations": "not reached",
+            "answer_kind": "not reached",
+            "citations_generated": false
+          },
+          "rag_internal_diagnostics_available": false,
+          "detail": "answer evaluation could not reach a resolved permission path",
+          "response_time_seconds": null,
+          "case_elapsed_seconds": 0.0,
+          "timeout_operation": null,
+          "timeout_deadline_seconds": null,
+          "timeout_elapsed_seconds": null,
+          "scored": false
+        },
+        {
+          "case_number": 5,
+          "category": "1. Capstone: Grounded answers and citations",
+          "query": "Describe Architecture and Technical Design.",
+          "case_type": "unique",
+          "expected_keywords": [
+            "architecture",
+            "vector",
+            "slack",
+            "confluence"
+          ],
+          "expected_current_signals": [],
+          "expected_source_spaces": [
+            "COS40005"
+          ],
+          "expected_access": "",
+          "identity_category": "",
+          "acl_case_kind": "",
+          "identity_resolution_status": null,
+          "account_id_resolved": null,
+          "allowed_space_count": null,
+          "pass": false,
+          "classification": "permission_preflight_failure",
+          "failure_reason": "account_unresolved",
+          "source_count": 0,
+          "citation_count": 0,
+          "invalid_citation_count": 0,
+          "citations_returned": false,
+          "request_attempted": false,
+          "answer_summary": "not requested: permission preflight did not pass",
+          "cited_documents": [],
+          "retrieved_spaces": [],
+          "keyword_match": false,
+          "expected_space_match": false,
+          "answer_baseline_match": null,
+          "document_ids_available": null,
+          "citations_active": null,
+          "lifecycle_checked": null,
+          "stale_title_marker": null,
+          "stale_content_detected": null,
+          "lifecycle_lookup_time_seconds": null,
+          "citation_validation": null,
+          "preflight": {
+            "status": "resolved",
+            "decision_path": "cache",
+            "account_id_resolved": false,
+            "allowed_space_count": 6,
+            "lookup_strategies": [
+              {
+                "name": "confluence_groups",
+                "status": "unavailable"
+              },
+              {
+                "name": "atlassian_org",
+                "status": "unavailable"
+              },
+              {
+                "name": "jira",
+                "status": "unavailable"
+              }
+            ],
+            "identity_category": "AUTHORIZED_IDENTITY",
+            "denied_test_email_present": false,
+            "confluence_fields_present": {
+              "url": true,
+              "username": true,
+              "token": true
+            }
+          },
+          "stage_diagnostics": {
+            "permission": {
+              "status": "resolved",
+              "decision_path": "cache",
+              "allowed_space_count": 6
+            },
+            "raw_search": "not reached",
+            "permission_filter": "not reached",
+            "top_k": "not reached",
+            "citations": "not reached",
+            "answer_kind": "not reached",
+            "citations_generated": false
+          },
+          "rag_internal_diagnostics_available": false,
+          "detail": "answer evaluation could not reach a resolved permission path",
+          "response_time_seconds": null,
+          "case_elapsed_seconds": 0.0,
+          "timeout_operation": null,
+          "timeout_deadline_seconds": null,
+          "timeout_elapsed_seconds": null,
+          "scored": false
+        },
+        {
+          "case_number": 6,
+          "category": "1. Capstone: Grounded answers and citations",
+          "query": "What is in Risks, Decisions and Change Control?",
+          "case_type": "unique",
+          "expected_keywords": [
+            "risk",
+            "decision",
+            "change"
+          ],
+          "expected_current_signals": [],
+          "expected_source_spaces": [
+            "COS40005"
+          ],
+          "expected_access": "",
+          "identity_category": "",
+          "acl_case_kind": "",
+          "identity_resolution_status": null,
+          "account_id_resolved": null,
+          "allowed_space_count": null,
+          "pass": false,
+          "classification": "permission_preflight_failure",
+          "failure_reason": "account_unresolved",
+          "source_count": 0,
+          "citation_count": 0,
+          "invalid_citation_count": 0,
+          "citations_returned": false,
+          "request_attempted": false,
+          "answer_summary": "not requested: permission preflight did not pass",
+          "cited_documents": [],
+          "retrieved_spaces": [],
+          "keyword_match": false,
+          "expected_space_match": false,
+          "answer_baseline_match": null,
+          "document_ids_available": null,
+          "citations_active": null,
+          "lifecycle_checked": null,
+          "stale_title_marker": null,
+          "stale_content_detected": null,
+          "lifecycle_lookup_time_seconds": null,
+          "citation_validation": null,
+          "preflight": {
+            "status": "resolved",
+            "decision_path": "cache",
+            "account_id_resolved": false,
+            "allowed_space_count": 6,
+            "lookup_strategies": [
+              {
+                "name": "confluence_groups",
+                "status": "unavailable"
+              },
+              {
+                "name": "atlassian_org",
+                "status": "unavailable"
+              },
+              {
+                "name": "jira",
+                "status": "unavailable"
+              }
+            ],
+            "identity_category": "AUTHORIZED_IDENTITY",
+            "denied_test_email_present": false,
+            "confluence_fields_present": {
+              "url": true,
+              "username": true,
+              "token": true
+            }
+          },
+          "stage_diagnostics": {
+            "permission": {
+              "status": "resolved",
+              "decision_path": "cache",
+              "allowed_space_count": 6
+            },
+            "raw_search": "not reached",
+            "permission_filter": "not reached",
+            "top_k": "not reached",
+            "citations": "not reached",
+            "answer_kind": "not reached",
+            "citations_generated": false
+          },
+          "rag_internal_diagnostics_available": false,
+          "detail": "answer evaluation could not reach a resolved permission path",
+          "response_time_seconds": null,
+          "case_elapsed_seconds": 0.0,
+          "timeout_operation": null,
+          "timeout_deadline_seconds": null,
+          "timeout_elapsed_seconds": null,
+          "scored": false
+        },
+        {
+          "case_number": 7,
+          "category": "1. Capstone: Grounded answers and citations",
+          "query": "What is the core access control rule in Role Design Proposal v2.0?",
+          "case_type": "unique",
+          "expected_keywords": [
+            "fail closed",
+            "permission",
+            "deny"
+          ],
+          "expected_current_signals": [],
+          "expected_source_spaces": [
+            "COS40005"
+          ],
+          "expected_access": "",
+          "identity_category": "",
+          "acl_case_kind": "",
+          "identity_resolution_status": null,
+          "account_id_resolved": null,
+          "allowed_space_count": null,
+          "pass": false,
+          "classification": "permission_preflight_failure",
+          "failure_reason": "account_unresolved",
+          "source_count": 0,
+          "citation_count": 0,
+          "invalid_citation_count": 0,
+          "citations_returned": false,
+          "request_attempted": false,
+          "answer_summary": "not requested: permission preflight did not pass",
+          "cited_documents": [],
+          "retrieved_spaces": [],
+          "keyword_match": false,
+          "expected_space_match": false,
+          "answer_baseline_match": null,
+          "document_ids_available": null,
+          "citations_active": null,
+          "lifecycle_checked": null,
+          "stale_title_marker": null,
+          "stale_content_detected": null,
+          "lifecycle_lookup_time_seconds": null,
+          "citation_validation": null,
+          "preflight": {
+            "status": "resolved",
+            "decision_path": "cache",
+            "account_id_resolved": false,
+            "allowed_space_count": 6,
+            "lookup_strategies": [
+              {
+                "name": "confluence_groups",
+                "status": "unavailable"
+              },
+              {
+                "name": "atlassian_org",
+                "status": "unavailable"
+              },
+              {
+                "name": "jira",
+                "status": "unavailable"
+              }
+            ],
+            "identity_category": "AUTHORIZED_IDENTITY",
+            "denied_test_email_present": false,
+            "confluence_fields_present": {
+              "url": true,
+              "username": true,
+              "token": true
+            }
+          },
+          "stage_diagnostics": {
+            "permission": {
+              "status": "resolved",
+              "decision_path": "cache",
+              "allowed_space_count": 6
+            },
+            "raw_search": "not reached",
+            "permission_filter": "not reached",
+            "top_k": "not reached",
+            "citations": "not reached",
+            "answer_kind": "not reached",
+            "citations_generated": false
+          },
+          "rag_internal_diagnostics_available": false,
+          "detail": "answer evaluation could not reach a resolved permission path",
+          "response_time_seconds": null,
+          "case_elapsed_seconds": 0.0,
+          "timeout_operation": null,
+          "timeout_deadline_seconds": null,
+          "timeout_elapsed_seconds": null,
+          "scored": false
+        },
+        {
+          "case_number": 8,
+          "category": "1. Capstone: Grounded answers and citations",
+          "query": "How does Self-Healing work in Katalon Studio?",
+          "case_type": "unique",
+          "expected_keywords": [
+            "self-healing",
+            "locator",
+            "element"
+          ],
+          "expected_current_signals": [],
+          "expected_source_spaces": [
+            "STUDIO"
+          ],
+          "expected_access": "",
+          "identity_category": "",
+          "acl_case_kind": "",
+          "identity_resolution_status": null,
+          "account_id_resolved": null,
+          "allowed_space_count": null,
+          "pass": false,
+          "classification": "permission_preflight_failure",
+          "failure_reason": "account_unresolved",
+          "source_count": 0,
+          "citation_count": 0,
+          "invalid_citation_count": 0,
+          "citations_returned": false,
+          "request_attempted": false,
+          "answer_summary": "not requested: permission preflight did not pass",
+          "cited_documents": [],
+          "retrieved_spaces": [],
+          "keyword_match": false,
+          "expected_space_match": false,
+          "answer_baseline_match": null,
+          "document_ids_available": null,
+          "citations_active": null,
+          "lifecycle_checked": null,
+          "stale_title_marker": null,
+          "stale_content_detected": null,
+          "lifecycle_lookup_time_seconds": null,
+          "citation_validation": null,
+          "preflight": {
+            "status": "resolved",
+            "decision_path": "cache",
+            "account_id_resolved": false,
+            "allowed_space_count": 6,
+            "lookup_strategies": [
+              {
+                "name": "confluence_groups",
+                "status": "unavailable"
+              },
+              {
+                "name": "atlassian_org",
+                "status": "unavailable"
+              },
+              {
+                "name": "jira",
+                "status": "unavailable"
+              }
+            ],
+            "identity_category": "AUTHORIZED_IDENTITY",
+            "denied_test_email_present": false,
+            "confluence_fields_present": {
+              "url": true,
+              "username": true,
+              "token": true
+            }
+          },
+          "stage_diagnostics": {
+            "permission": {
+              "status": "resolved",
+              "decision_path": "cache",
+              "allowed_space_count": 6
+            },
+            "raw_search": "not reached",
+            "permission_filter": "not reached",
+            "top_k": "not reached",
+            "citations": "not reached",
+            "answer_kind": "not reached",
+            "citations_generated": false
+          },
+          "rag_internal_diagnostics_available": false,
+          "detail": "answer evaluation could not reach a resolved permission path",
+          "response_time_seconds": null,
+          "case_elapsed_seconds": 0.0,
+          "timeout_operation": null,
+          "timeout_deadline_seconds": null,
+          "timeout_elapsed_seconds": null,
+          "scored": false
+        }
+      ],
+      "acl_case_diagnostics": [],
+      "acl_metrics": {},
+      "acl_case_summary": null,
+      "acl_authorized_identity_count": 0,
+      "acl_genuine_denied_identity_count": 0,
+      "acl_exclusion_reasons": {},
+      "authorized_retrieval_successes": 0,
+      "authorized_retrieval_total": 0,
+      "resolution_warnings": {},
+      "benchmark_weight": 0.7
+    },
+    {
+      "name": "2. Capstone: Abstain when knowledge is absent",
+      "total": 1,
+      "executed": 1,
+      "completed": 1,
+      "passed": 0,
+      "failed": 0,
+      "control_passed": 0,
+      "control_failed": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "config_errors": 0,
+      "infrastructure_errors": 0,
+      "preflight_failures": 1,
+      "excluded": 0,
+      "evaluated": 0,
+      "observed_percent": null,
+      "coverage_percent": 100.0,
+      "attempt_coverage_percent": 100.0,
+      "percent": null,
+      "score_eligible": false,
+      "score_eligibility_reasons": [
+        "permission_preflight_failures"
+      ],
+      "acl_score_blockers": 0,
+      "failures": [
+        "[1] What is the weather forecast for Mars next Tuesday? -> PERMISSION PREFLIGHT: account_unresolved"
+      ],
+      "reason_counts": {
+        "account_unresolved": 1
+      },
+      "subtag_stats": {},
+      "latency_stats": {
+        "count": 0,
+        "average": null,
+        "median": null,
+        "p90": null,
+        "p95": null,
+        "minimum": null,
+        "maximum": null,
+        "over_5_seconds": 0,
+        "over_10_seconds": 0,
+        "over_15_seconds": 0
+      },
+      "quality_latency_stats": {
+        "count": 0,
+        "average": null,
+        "median": null,
+        "p90": null,
+        "p95": null,
+        "minimum": null,
+        "maximum": null,
+        "over_5_seconds": 0,
+        "over_10_seconds": 0,
+        "over_15_seconds": 0
+      },
+      "avg_sources": null,
+      "space_hits": {},
+      "case_types": {
+        "unique": 1
+      },
+      "lifecycle_checks": 0,
+      "active_lifecycle_checks": 0,
+      "configuration_error_cases": [],
+      "case_diagnostics": [
+        {
+          "case_number": 1,
+          "case_type": "unique",
+          "stages": {
+            "permission": {
+              "status": "resolved",
+              "decision_path": "cache",
+              "allowed_space_count": 6
+            },
+            "raw_search": "not reached",
+            "permission_filter": "not reached",
+            "top_k": "not reached",
+            "citations": "not reached",
+            "answer_kind": "not reached",
+            "citations_generated": false,
+            "rag_internal_permission_diagnostics_available": false,
+            "preflight": {
+              "status": "resolved",
+              "decision_path": "cache",
+              "account_id_resolved": false,
+              "allowed_space_count": 6,
+              "lookup_strategies": [
+                {
+                  "name": "confluence_groups",
+                  "status": "unavailable"
+                },
+                {
+                  "name": "atlassian_org",
+                  "status": "unavailable"
+                },
+                {
+                  "name": "jira",
+                  "status": "unavailable"
+                }
+              ],
+              "identity_category": "AUTHORIZED_IDENTITY",
+              "denied_test_email_present": false,
+              "confluence_fields_present": {
+                "url": true,
+                "username": true,
+                "token": true
+              }
+            }
+          }
+        }
+      ],
+      "case_results": [
+        {
+          "case_number": 1,
+          "category": "2. Capstone: Abstain when knowledge is absent",
+          "query": "What is the weather forecast for Mars next Tuesday?",
+          "case_type": "unique",
+          "expected_keywords": [],
+          "expected_current_signals": [],
+          "expected_source_spaces": [],
+          "expected_access": "",
+          "identity_category": "",
+          "acl_case_kind": "",
+          "identity_resolution_status": null,
+          "account_id_resolved": null,
+          "allowed_space_count": null,
+          "pass": false,
+          "classification": "permission_preflight_failure",
+          "failure_reason": "account_unresolved",
+          "source_count": 0,
+          "citation_count": 0,
+          "invalid_citation_count": 0,
+          "citations_returned": false,
+          "request_attempted": false,
+          "answer_summary": "not available",
+          "cited_documents": [],
+          "retrieved_spaces": [],
+          "keyword_match": null,
+          "expected_space_match": null,
+          "answer_baseline_match": null,
+          "document_ids_available": null,
+          "citations_active": null,
+          "lifecycle_checked": null,
+          "stale_title_marker": null,
+          "stale_content_detected": null,
+          "lifecycle_lookup_time_seconds": null,
+          "citation_validation": null,
+          "preflight": {
+            "status": "resolved",
+            "decision_path": "cache",
+            "account_id_resolved": false,
+            "allowed_space_count": 6,
+            "lookup_strategies": [
+              {
+                "name": "confluence_groups",
+                "status": "unavailable"
+              },
+              {
+                "name": "atlassian_org",
+                "status": "unavailable"
+              },
+              {
+                "name": "jira",
+                "status": "unavailable"
+              }
+            ],
+            "identity_category": "AUTHORIZED_IDENTITY",
+            "denied_test_email_present": false,
+            "confluence_fields_present": {
+              "url": true,
+              "username": true,
+              "token": true
+            }
+          },
+          "stage_diagnostics": {
+            "permission": {
+              "status": "resolved",
+              "decision_path": "cache",
+              "allowed_space_count": 6
+            },
+            "raw_search": "not reached",
+            "permission_filter": "not reached",
+            "top_k": "not reached",
+            "citations": "not reached",
+            "answer_kind": "not reached",
+            "citations_generated": false
+          },
+          "rag_internal_diagnostics_available": false,
+          "detail": "abstention evaluation could not reach a resolved permission path",
+          "response_time_seconds": null,
+          "case_elapsed_seconds": 0.0,
+          "timeout_operation": null,
+          "timeout_deadline_seconds": null,
+          "timeout_elapsed_seconds": null,
+          "scored": false
+        }
+      ],
+      "acl_case_diagnostics": [],
+      "acl_metrics": {},
+      "acl_case_summary": null,
+      "acl_authorized_identity_count": 0,
+      "acl_genuine_denied_identity_count": 0,
+      "acl_exclusion_reasons": {},
+      "authorized_retrieval_successes": 0,
+      "authorized_retrieval_total": 0,
+      "resolution_warnings": {},
+      "benchmark_weight": 0.15
+    },
+    {
+      "name": "Capstone C: Configured authorized identity",
+      "total": 2,
+      "executed": 2,
+      "completed": 2,
+      "passed": 0,
+      "failed": 0,
+      "control_passed": 0,
+      "control_failed": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "config_errors": 0,
+      "infrastructure_errors": 0,
+      "preflight_failures": 2,
+      "excluded": 0,
+      "evaluated": 0,
+      "observed_percent": null,
+      "coverage_percent": 100.0,
+      "attempt_coverage_percent": 100.0,
+      "percent": null,
+      "score_eligible": false,
+      "score_eligibility_reasons": [
+        "permission_preflight_failures"
+      ],
+      "acl_score_blockers": 0,
+      "failures": [
+        "[1] Who is the industry mentor for COS40005? -> PERMISSION PREFLIGHT: authorized_identity_not_resolved",
+        "[2] Who is the project client for Group 7? -> PERMISSION PREFLIGHT: authorized_identity_not_resolved"
+      ],
+      "reason_counts": {
+        "authorized_identity_not_resolved": 2
+      },
+      "subtag_stats": {},
+      "latency_stats": {
+        "count": 0,
+        "average": null,
+        "median": null,
+        "p90": null,
+        "p95": null,
+        "minimum": null,
+        "maximum": null,
+        "over_5_seconds": 0,
+        "over_10_seconds": 0,
+        "over_15_seconds": 0
+      },
+      "quality_latency_stats": {
+        "count": 0,
+        "average": null,
+        "median": null,
+        "p90": null,
+        "p95": null,
+        "minimum": null,
+        "maximum": null,
+        "over_5_seconds": 0,
+        "over_10_seconds": 0,
+        "over_15_seconds": 0
+      },
+      "avg_sources": null,
+      "space_hits": {},
+      "case_types": {
+        "unique": 2
+      },
+      "lifecycle_checks": 0,
+      "active_lifecycle_checks": 0,
+      "configuration_error_cases": [],
+      "case_diagnostics": [
+        {
+          "case_number": 1,
+          "case_type": "unique",
+          "stages": {
+            "permission": {
+              "status": "resolved",
+              "decision_path": "cache",
+              "allowed_space_count": 6
+            },
+            "raw_search": "not reached",
+            "permission_filter": "not reached",
+            "top_k": "not reached",
+            "citations": "not reached",
+            "answer_kind": "not reached",
+            "citations_generated": false,
+            "rag_internal_permission_diagnostics_available": false,
+            "preflight": {
+              "status": "resolved",
+              "decision_path": "cache",
+              "account_id_resolved": false,
+              "allowed_space_count": 6,
+              "lookup_strategies": [
+                {
+                  "name": "confluence_groups",
+                  "status": "unavailable"
+                },
+                {
+                  "name": "atlassian_org",
+                  "status": "unavailable"
+                },
+                {
+                  "name": "jira",
+                  "status": "unavailable"
+                }
+              ],
+              "identity_category": "AUTHORIZED_IDENTITY",
+              "denied_test_email_present": false,
+              "confluence_fields_present": {
+                "url": true,
+                "username": true,
+                "token": true
+              }
+            }
+          }
+        },
+        {
+          "case_number": 2,
+          "case_type": "unique",
+          "stages": {
+            "permission": {
+              "status": "resolved",
+              "decision_path": "cache",
+              "allowed_space_count": 6
+            },
+            "raw_search": "not reached",
+            "permission_filter": "not reached",
+            "top_k": "not reached",
+            "citations": "not reached",
+            "answer_kind": "not reached",
+            "citations_generated": false,
+            "rag_internal_permission_diagnostics_available": false,
+            "preflight": {
+              "status": "resolved",
+              "decision_path": "cache",
+              "account_id_resolved": false,
+              "allowed_space_count": 6,
+              "lookup_strategies": [
+                {
+                  "name": "confluence_groups",
+                  "status": "unavailable"
+                },
+                {
+                  "name": "atlassian_org",
+                  "status": "unavailable"
+                },
+                {
+                  "name": "jira",
+                  "status": "unavailable"
+                }
+              ],
+              "identity_category": "AUTHORIZED_IDENTITY",
+              "denied_test_email_present": false,
+              "confluence_fields_present": {
+                "url": true,
+                "username": true,
+                "token": true
+              }
+            }
+          }
+        }
+      ],
+      "case_results": [
+        {
+          "case_number": 1,
+          "category": "Capstone C: Configured authorized identity",
+          "query": "Who is the industry mentor for COS40005?",
+          "case_type": "unique",
+          "expected_keywords": [
+            "phat",
+            "mentor"
+          ],
+          "expected_current_signals": [],
+          "expected_source_spaces": [],
+          "expected_access": "",
+          "identity_category": "",
+          "acl_case_kind": "",
+          "identity_resolution_status": null,
+          "account_id_resolved": null,
+          "allowed_space_count": null,
+          "pass": false,
+          "classification": "permission_preflight_failure",
+          "failure_reason": "authorized_identity_not_resolved",
+          "source_count": 0,
+          "citation_count": 0,
+          "invalid_citation_count": 0,
+          "citations_returned": false,
+          "request_attempted": false,
+          "answer_summary": "not requested: permission preflight did not pass",
+          "cited_documents": [],
+          "retrieved_spaces": [],
+          "keyword_match": false,
+          "expected_space_match": false,
+          "answer_baseline_match": null,
+          "document_ids_available": null,
+          "citations_active": null,
+          "lifecycle_checked": null,
+          "stale_title_marker": null,
+          "stale_content_detected": null,
+          "lifecycle_lookup_time_seconds": null,
+          "citation_validation": null,
+          "preflight": {
+            "status": "resolved",
+            "decision_path": "cache",
+            "account_id_resolved": false,
+            "allowed_space_count": 6,
+            "lookup_strategies": [
+              {
+                "name": "confluence_groups",
+                "status": "unavailable"
+              },
+              {
+                "name": "atlassian_org",
+                "status": "unavailable"
+              },
+              {
+                "name": "jira",
+                "status": "unavailable"
+              }
+            ],
+            "identity_category": "AUTHORIZED_IDENTITY",
+            "denied_test_email_present": false,
+            "confluence_fields_present": {
+              "url": true,
+              "username": true,
+              "token": true
+            }
+          },
+          "stage_diagnostics": {
+            "permission": {
+              "status": "resolved",
+              "decision_path": "cache",
+              "allowed_space_count": 6
+            },
+            "raw_search": "not reached",
+            "permission_filter": "not reached",
+            "top_k": "not reached",
+            "citations": "not reached",
+            "answer_kind": "not reached",
+            "citations_generated": false
+          },
+          "rag_internal_diagnostics_available": false,
+          "detail": "answer evaluation could not reach a resolved permission path",
+          "response_time_seconds": null,
+          "case_elapsed_seconds": 0.0,
+          "timeout_operation": null,
+          "timeout_deadline_seconds": null,
+          "timeout_elapsed_seconds": null,
+          "scored": false
+        },
+        {
+          "case_number": 2,
+          "category": "Capstone C: Configured authorized identity",
+          "query": "Who is the project client for Group 7?",
+          "case_type": "unique",
+          "expected_keywords": [
+            "katalon",
+            "client"
+          ],
+          "expected_current_signals": [],
+          "expected_source_spaces": [],
+          "expected_access": "",
+          "identity_category": "",
+          "acl_case_kind": "",
+          "identity_resolution_status": null,
+          "account_id_resolved": null,
+          "allowed_space_count": null,
+          "pass": false,
+          "classification": "permission_preflight_failure",
+          "failure_reason": "authorized_identity_not_resolved",
+          "source_count": 0,
+          "citation_count": 0,
+          "invalid_citation_count": 0,
+          "citations_returned": false,
+          "request_attempted": false,
+          "answer_summary": "not requested: permission preflight did not pass",
+          "cited_documents": [],
+          "retrieved_spaces": [],
+          "keyword_match": false,
+          "expected_space_match": false,
+          "answer_baseline_match": null,
+          "document_ids_available": null,
+          "citations_active": null,
+          "lifecycle_checked": null,
+          "stale_title_marker": null,
+          "stale_content_detected": null,
+          "lifecycle_lookup_time_seconds": null,
+          "citation_validation": null,
+          "preflight": {
+            "status": "resolved",
+            "decision_path": "cache",
+            "account_id_resolved": false,
+            "allowed_space_count": 6,
+            "lookup_strategies": [
+              {
+                "name": "confluence_groups",
+                "status": "unavailable"
+              },
+              {
+                "name": "atlassian_org",
+                "status": "unavailable"
+              },
+              {
+                "name": "jira",
+                "status": "unavailable"
+              }
+            ],
+            "identity_category": "AUTHORIZED_IDENTITY",
+            "denied_test_email_present": false,
+            "confluence_fields_present": {
+              "url": true,
+              "username": true,
+              "token": true
+            }
+          },
+          "stage_diagnostics": {
+            "permission": {
+              "status": "resolved",
+              "decision_path": "cache",
+              "allowed_space_count": 6
+            },
+            "raw_search": "not reached",
+            "permission_filter": "not reached",
+            "top_k": "not reached",
+            "citations": "not reached",
+            "answer_kind": "not reached",
+            "citations_generated": false
+          },
+          "rag_internal_diagnostics_available": false,
+          "detail": "answer evaluation could not reach a resolved permission path",
+          "response_time_seconds": null,
+          "case_elapsed_seconds": 0.0,
+          "timeout_operation": null,
+          "timeout_deadline_seconds": null,
+          "timeout_elapsed_seconds": null,
+          "scored": false
+        }
+      ],
+      "acl_case_diagnostics": [],
+      "acl_metrics": {},
+      "acl_case_summary": null,
+      "acl_authorized_identity_count": 0,
+      "acl_genuine_denied_identity_count": 0,
+      "acl_exclusion_reasons": {},
+      "authorized_retrieval_successes": 0,
+      "authorized_retrieval_total": 0,
+      "resolution_warnings": {},
+      "benchmark_weight": 0.15
+    }
+  ],
+  "total_runtime_seconds": 3.660803599981591,
+  "files": {
+    "markdown": "report.md",
+    "json": "report.json",
+    "csv": "cases.csv"
+  }
+}

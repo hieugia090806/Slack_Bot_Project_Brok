@@ -265,12 +265,14 @@ def test_dry_run_has_no_store_writes_and_counts_restrictions():
     assert store.writes == []
 
 
-def test_run_category_pass_does_not_reference_failure_locals():
-    from test_bot import run_category
+def test_evaluation_answer_pass_path_returns_no_failure_reason():
+    from test_bot import _answer_check
 
-    result = run_category("unit", [("case",)], lambda _: {"ok": True, "detail": "ok", "subtag": "PASS"})
-    assert result["passed"] == 1
-    assert result["failures"] == []
+    passed, reason = _answer_check(
+        {"answer_signal_groups": [["grounded answer"]]}, "A grounded answer"
+    )
+    assert passed is True
+    assert reason == ""
 
 
 def _install_fake_gemini(monkeypatch, outcomes):

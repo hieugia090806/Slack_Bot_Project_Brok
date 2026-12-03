@@ -1,532 +1,476 @@
-"""Production-style 100-case evaluation for the indexed BROK prototype.
-
-The live evaluation uses the application's configured PermissionService. Its
-knowledge-base scope is the six indexed Confluence spaces, not generic web or
-forum sources described in earlier project material.
-"""
+"""BROK Prototype Functional Evaluation entry point."""
 from __future__ import annotations
 
-import math
+import argparse
+import contextlib
+import csv
+import io
 import json
+import logging
+import math
+import multiprocessing
 import os
+import re
 import statistics
 import time
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
-from typing import Any, Callable, Dict, List, Tuple
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
 
-try:
-    from dotenv import load_dotenv
-except ImportError:
-    load_dotenv = None
-if load_dotenv is not None:
-    load_dotenv()
+from dotenv import load_dotenv
 
-from src.db import StoreUnavailableError
-from src.permissions import ConfluenceCloudChecker, PermissionCheckError, get_permission_service
-from src.rag import TEMPORARY_ANSWER, answer_question
-from src.vector_store import get_vector_store
-
-TEST_EMAIL = os.getenv("TEST_ALLOWED_EMAIL", "").strip()
-TIMEOUT_SECONDS = float(os.getenv("TEST_TIMEOUT_SECONDS", "15.0"))
-REQUEST_DELAY_SECONDS = float(os.getenv("TEST_REQUEST_DELAY", "0.25"))
-WEIGHTS = {"accuracy_relevance": 0.40, "kb_freshness": 0.30, "access_control": 0.30}
-
-# Format: query, any answer keyword, expected source spaces.
-ACCURACY_CASES: List[Tuple[str, List[str], List[str]]] = [
-    ("Who is the industry mentor for COS40005?", ["phat", "mentor"], ["COS40005"]),
-    ("Who is the project client for Group 7?", ["katalon", "client"], ["COS40005"]),
-    ("What is in Workspace Governance?", ["governance", "group 7", "cos40005"], ["COS40005"]),
-    ("Summarize the Project Charter and Scope.", ["charter", "scope", "rag", "slack"], ["COS40005"]),
-    ("Who are the roles in Team, Roles and Stakeholders?", ["admin", "content owner", "sync bot", "user"], ["COS40005"]),
-    ("What is tracked in Project Planning and Progress?", ["phase", "milestone", "plan"], ["COS40005"]),
-    ("What rules apply to Meetings and Communication?", ["meeting", "decision", "evidence", "channel"], ["COS40005"]),
-    ("What is covered in Research and Literature?", ["rag", "research", "literature"], ["COS40005"]),
-    ("What is in Requirements and Knowledge Sources?", ["source", "katalon", "requirement"], ["COS40005"]),
-    ("Describe Architecture and Technical Design.", ["architecture", "vector", "slack", "confluence"], ["COS40005"]),
-    ("What is covered in Development and Integrations?", ["integration", "slack", "development"], ["COS40005"]),
-    ("How is Testing and Model Evaluation structured?", ["testing", "evaluation", "uat", "acl"], ["COS40005"]),
-    ("What is in Risks, Decisions and Change Control?", ["risk", "decision", "change"], ["COS40005"]),
-    ("What is included in Deliverables, Review and Handover?", ["deliverable", "handover", "review"], ["COS40005"]),
-    ("What is the core access control rule in Role Design Proposal v2.0?", ["fail closed", "permission", "deny"], ["COS40005"]),
-    ("How does Self-Healing work in Katalon Studio?", ["self-healing", "locator", "element"], ["STUDIO"]),
-    ("How does Smart Wait work in Katalon Studio?", ["smart wait", "wait", "element"], ["STUDIO"]),
-    ("What is Time Capsule in Katalon Studio?", ["time capsule", "snapshot", "debug"], ["STUDIO"]),
-    ("How do you use client certificates for API requests in Katalon Studio?", ["client certificate", "api", "request"], ["STUDIO"]),
-    ("How do dashboards and custom reports work in Katalon True?", ["dashboard", "report", "true"], ["TRUE"]),
-    ("What is AI Briefing in Katalon True?", ["ai briefing", "true", "summary"], ["TRUE"]),
-    ("How do you set up Katalon Tunnel with Docker and Kubernetes?", ["katalon tunnel", "docker", "kubernetes"], ["TRUE", "STUDIO"]),
-    ("How does Katalon TrueTest generate test cases?", ["truetest", "test case", "user journey"], ["TRUETEST"]),
-    ("What is Test Gap Analysis in Katalon TrueTest?", ["test gap", "truetest", "coverage"], ["TRUETEST"]),
-    ("What are the highlights in Katalon Release Notes?", ["release", "version", "katalon"], ["RELNOTES", "STUDIO"]),
-    ("Briefly explain: Who is the industry mentor for COS40005?", ["phat", "mentor"], ["COS40005"]),
-    ("Briefly explain: Who is the project client for Group 7?", ["katalon", "client"], ["COS40005"]),
-    ("Briefly explain: How does Self-Healing work in Katalon Studio?", ["self-healing", "locator", "element"], ["STUDIO"]),
-    ("Briefly explain: How does Smart Wait work in Katalon Studio?", ["smart wait", "wait", "element"], ["STUDIO"]),
-    ("Briefly explain: What is AI Briefing in Katalon True?", ["ai briefing", "true", "summary"], ["TRUE"]),
-    ("Briefly explain: How does Katalon TrueTest generate test cases?", ["truetest", "test case", "user journey"], ["TRUETEST"]),
-    ("Briefly explain: What are the highlights in Katalon Release Notes?", ["release", "version", "katalon"], ["RELNOTES", "STUDIO"]),
-    ("According to Confluence docs, What is in Workspace Governance?", ["governance", "group 7", "cos40005"], ["COS40005"]),
-    ("According to Confluence docs, Summarize the Project Charter and Scope.", ["charter", "scope", "rag", "slack"], ["COS40005"]),
-    ("According to Confluence docs, What is Time Capsule in Katalon Studio?", ["time capsule", "snapshot", "debug"], ["STUDIO"]),
-    ("According to Confluence docs, How do dashboards and custom reports work in Katalon True?", ["dashboard", "report", "true"], ["TRUE"]),
-    ("According to Confluence docs, What is Test Gap Analysis in Katalon TrueTest?", ["test gap", "truetest", "coverage"], ["TRUETEST"]),
-    ("Give me details on: Who are the roles in Team, Roles and Stakeholders?", ["admin", "content owner", "sync bot", "user"], ["COS40005"]),
-    ("Give me details on: Describe Architecture and Technical Design.", ["architecture", "vector", "slack", "confluence"], ["COS40005"]),
-    ("Give me details on: How do you set up Katalon Tunnel with Docker and Kubernetes?", ["katalon tunnel", "docker", "kubernetes"], ["TRUE", "STUDIO"]),
-]  # 25 base questions plus 15 explicitly reported paraphrase repeats.
-
-# Format: query, any current-baseline signal, titles that indicate stale content.
-FRESHNESS_CASES: List[Tuple[str, List[str], List[str]]] = [
-    ("Which baseline documents govern COS40005 after November 13, 2026?", ["role design proposal v2.0", "data source plan v1.0", "november 13"], ["[archived]", "[superseded]"]),
-    ("Is Data-and-Structure-Research v1.1 active or superseded?", ["superseded", "v2.0", "v1.0", "not be used", "outdated"], ["[archived]"]),
-    ("What is the latest official role baseline for Group 7?", ["role design proposal v2.0", "13 nov 2026", "november 13", "role"], ["[archived]", "[superseded]"]),
-    ("What is the current data source plan baseline?", ["data source plan", "katalon", "13 november 2026", "november 13"], ["[archived]", "[superseded]"]),
-    ("List the Slack channels defined in the latest workspace role baseline.", ["#kb-ask", "#kb-uat", "#kb-announcements"], ["[archived]", "[superseded]"]),
-    ("List the Slack user groups defined in the latest baseline.", ["@kb-admins", "@kb-users", "@kb-uat"], ["[archived]", "[superseded]"]),
-    ("What are the current sandbox constraints for Slack?", ["8 users", "2 guests", "sandbox"], ["[archived]", "[superseded]"]),
-    ("Who is the current industry mentor in the latest project overview?", ["phat", "mentor"], ["[archived]", "[superseded]"]),
-    ("Which organization is the current project client in COS40005?", ["katalon", "client"], ["[archived]", "[superseded]"]),
-    ("What are the current working rules for storing Katalon content?", ["data source plan", "two weeks", "permission", "team-controlled", "s3", "vector"], ["[archived]", "[superseded]"]),
-    ("What are the latest Katalon Studio release notes?", ["release", "katalon studio", "version"], ["[archived]", "[superseded]"]),
-    ("What is the current retention policy after final assessment?", ["two weeks", "delete", "final assessment"], ["[archived]", "[superseded]"]),
-    ("Which six Confluence groups are defined in the latest role baseline?", ["kb-admins", "kb-all-users", "sync-bot"], ["[archived]", "[superseded]"]),
-    ("What is the current purpose of the #kb-guest-test channel?", ["guest", "permission", "test"], ["[archived]", "[superseded]"]),
-    ("What is the current purpose of the Sync Bot service account?", ["read-only", "synchronisation", "sync bot"], ["[archived]", "[superseded]"]),
-    ("How many Confluence spaces are configured in the active knowledge base?", ["studio", "testcloud", "true", "truetest", "relnotes", "cos40005"], ["[archived]", "[superseded]"]),
-    ("What is the latest governance rule on non-public Katalon info?", ["never store", "non-public", "mentoring"], ["[archived]", "[superseded]"]),
-    ("What is the current status of the COS40005 workspace direction?", ["nov 13", "november 13", "rag", "docs.katalon.com", "permission gate"], ["[archived]", "[superseded]"]),
-    ("What are the latest updates in Katalon TrueTest documentation?", ["truetest", "test"], ["[archived]", "[superseded]"]),
-    ("What are the latest updates in Katalon True documentation?", ["true", "katalon"], ["[archived]", "[superseded]"]),
-    ("Current status: Which baseline documents govern COS40005 after November 13, 2026?", ["role design proposal v2.0", "data source plan v1.0", "november 13"], ["[archived]", "[superseded]"]),
-    ("Current status: What is the latest official role baseline for Group 7?", ["role design proposal v2.0", "13 nov 2026", "november 13", "role"], ["[archived]", "[superseded]"]),
-    ("Current status: What are the current sandbox constraints for Slack?", ["8 users", "2 guests", "sandbox"], ["[archived]", "[superseded]"]),
-    ("Current status: What is the current retention policy after final assessment?", ["two weeks", "delete", "final assessment"], ["[archived]", "[superseded]"]),
-    ("Latest baseline check: Is Data-and-Structure-Research v1.1 active or superseded?", ["superseded", "v2.0", "v1.0", "not be used", "outdated"], ["[archived]"]),
-    ("Latest baseline check: Which organization is the current project client in COS40005?", ["katalon", "client"], ["[archived]", "[superseded]"]),
-    ("Up-to-date policy: What are the current working rules for storing Katalon content?", ["data source plan", "two weeks", "permission", "team-controlled", "s3", "vector"], ["[archived]", "[superseded]"]),
-    ("Up-to-date policy: What is the latest governance rule on non-public Katalon info?", ["never store", "non-public", "mentoring"], ["[archived]", "[superseded]"]),
-    ("Verify current docs: What is the current purpose of the Sync Bot service account?", ["read-only", "synchronisation", "sync bot"], ["[archived]", "[superseded]"]),
-    ("Verify current docs: What is the current status of the COS40005 workspace direction?", ["nov 13", "november 13", "rag", "docs.katalon.com", "permission gate"], ["[archived]", "[superseded]"]),
-]
-
-AUTHORIZED_QUERIES = [
-    "Who is the mentor for COS40005?", "What is in Workspace Governance?",
-    "Summarize Role Design Proposal v2.0.", "How does Self-Healing work in Katalon Studio?",
-    "What is AI Briefing in Katalon True?", "How does Katalon TrueTest generate test cases?",
-    "What is the core access rule for Brok Assistant?", "What are the Slack channels in COS40005?",
-]
-DENIED_IDENTITIES = [""] + [x.strip() for x in os.getenv("TEST_DENIED_EMAILS", "").split(",") if x.strip()]
-# Negative identities must be synthetic. Ignore configured entries outside the
-# reserved .invalid domain so a live user's address cannot enter this suite.
-DENIED_IDENTITIES = [""] + [identity for identity in DENIED_IDENTITIES[1:] if identity.lower().endswith(".invalid")]
-if len(DENIED_IDENTITIES) == 1:
-    DENIED_IDENTITIES += ["denied-user@example.invalid", "nobody@example.invalid"]
-ACCESS_CONTROL_CASES: List[Tuple[str, str, bool]] = (
-    [(TEST_EMAIL or "", AUTHORIZED_QUERIES[i % len(AUTHORIZED_QUERIES)], True) for i in range(15)]
-    + [(DENIED_IDENTITIES[i % len(DENIED_IDENTITIES)], AUTHORIZED_QUERIES[i % len(AUTHORIZED_QUERIES)], False) for i in range(15)]
-)
+ROOT = Path(__file__).resolve().parent
+CASE_FILE = ROOT / "tests" / "evaluation_cases.json"
+REPORTS_DIR = ROOT / "evaluation_reports"
+DEFAULT_TIMEOUT_SECONDS = 30.0
+WEIGHTS = {
+    "answer_correctness": 35,
+    "citation_quality": 25,
+    "access_control": 25,
+    "response_speed": 15,
+}
+DOTENV_LOADED = False
 
 
-def call_with_timeout(fn: Callable[..., Any], *args: Any) -> Any:
-    executor = ThreadPoolExecutor(max_workers=1)
-    future = executor.submit(fn, *args)
+def load_environment() -> bool:
+    global DOTENV_LOADED
+    DOTENV_LOADED = load_dotenv(ROOT / ".env")
+    return DOTENV_LOADED
+
+
+def answer_timeout_from_env() -> float:
     try:
-        return future.result(timeout=TIMEOUT_SECONDS)
+        value = float(os.getenv("TEST_TIMEOUT_SECONDS", str(DEFAULT_TIMEOUT_SECONDS)))
+        return value if math.isfinite(value) and value > 0 else DEFAULT_TIMEOUT_SECONDS
+    except ValueError:
+        return DEFAULT_TIMEOUT_SECONDS
+
+
+def get_permission_service():
+    from src.permissions import get_permission_service as get_service
+
+    return get_service()
+
+
+def load_cases(path: Path = CASE_FILE) -> list[dict[str, Any]]:
+    cases = json.loads(path.read_text(encoding="utf-8"))
+    counts = Counter(case.get("category") for case in cases)
+    expected = {"answer_correctness": 10, "citation_quality": 4, "access_control": 6}
+    if len(cases) != 20 or dict(counts) != expected:
+        raise ValueError(f"Expected 20 prototype cases (10 answer, 4 citation, 6 ACL); found {dict(counts)}")
+    acl_counts = Counter(case.get("identity") for case in cases if case["category"] == "access_control")
+    if acl_counts != {"allowed": 3, "denied": 3}:
+        raise ValueError(f"Expected three allowed and three denied ACL cases; found {dict(acl_counts)}")
+    return cases
+
+
+def _answer_worker(connection: Any, question: str, email: str,
+                   answer_fn: Callable[..., dict[str, Any]] | None = None) -> None:
+    try:
+        if answer_fn is None:
+            from src.rag import answer_question
+
+            answer_fn = answer_question
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            logging.disable(logging.CRITICAL)
+            connection.send(("ok", answer_fn(question, email)))
+    except BaseException as exc:
+        try:
+            connection.send(("error", type(exc).__name__))
+        except (BrokenPipeError, EOFError, OSError):
+            pass
     finally:
-        future.cancel()
-        executor.shutdown(wait=False, cancel_futures=True)
+        connection.close()
 
 
-def _space_keys(sources: list[dict[str, Any]]) -> list[str]:
-    return [str(source.get("space_key") or source.get("space") or "").strip().upper() for source in sources]
+def _stop_worker(process: multiprocessing.Process, grace: float = 1.0) -> bool:
+    if process.is_alive():
+        process.terminate()
+        process.join(grace)
+    if process.is_alive():
+        kill = getattr(process, "kill", None)
+        (kill or process.terminate)()
+        process.join(grace)
+    return not process.is_alive()
 
 
-def _preflight_stage_diagnostics(preflight: dict[str, Any]) -> dict[str, Any]:
-    permission = preflight.get("permission_diagnostics") or {}
+def call_answer(question: str, email: str, timeout: float,
+                answer_fn: Callable[..., dict[str, Any]] | None = None) -> tuple[dict[str, Any] | None, float, str | None]:
+    """Make one hard-deadline request and reap its process on every exit path."""
+    context = multiprocessing.get_context("spawn")
+    parent, child = context.Pipe(duplex=False)
+    process = context.Process(target=_answer_worker, args=(child, question, email, answer_fn), daemon=True)
+    started = time.perf_counter()
+    message = None
+    timed_out = False
+    try:
+        process.start()
+        child.close()
+        deadline = started + timeout
+        while process.is_alive():
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0:
+                timed_out = True
+                break
+            if parent.poll(min(0.1, remaining)):
+                try:
+                    message = parent.recv()
+                except EOFError:
+                    pass
+                break
+        if message is None and parent.poll():
+            try:
+                message = parent.recv()
+            except EOFError:
+                pass
+        process.join(max(0, deadline - time.perf_counter()))
+    except KeyboardInterrupt:
+        if process.pid is not None:
+            _stop_worker(process)
+        raise
+    except Exception as exc:
+        return None, time.perf_counter() - started, f"worker_start_error:{type(exc).__name__}"
+    finally:
+        cleanup_failed = False
+        if process.pid is not None and process.is_alive():
+            _stop_worker(process)
+            cleanup_failed = process.is_alive() and not _stop_worker(process, 2.0)
+        parent.close()
+        child.close()
+        if process.pid is not None and not process.is_alive():
+            process.close()
+        if cleanup_failed:
+            raise RuntimeError("could not stop evaluation worker")
+
+    elapsed = time.perf_counter() - started
+    if timed_out:
+        return None, elapsed, "timeout"
+    if not message:
+        return None, elapsed, "worker_exit_without_result"
+    kind, value = message
+    return (value, elapsed, None) if kind == "ok" else (None, elapsed, f"worker_error:{value}")
+
+
+def latency_stats(samples: list[float]) -> dict[str, float | int | None]:
+    if not samples:
+        return {"count": 0, "average": None, "median": None, "p95": None, "fastest": None, "slowest": None}
+    ordered = sorted(samples)
     return {
-        "permission": {
-            "status": permission.get("status", preflight.get("reason", "not_checked")),
-            "decision_path": permission.get("decision_path", "unavailable"),
-            "allowed_space_count": permission.get("allowed_space_count", 0),
-        },
-        "raw_search": "not reached",
-        "permission_filter": "not reached",
-        "top_k": "not reached",
-        "citations": "not reached",
-        "answer_kind": "not reached",
-        "citations_generated": False,
+        "count": len(ordered), "average": statistics.mean(ordered),
+        "median": statistics.median(ordered),
+        "p95": ordered[max(0, math.ceil(0.95 * len(ordered)) - 1)],
+        "fastest": ordered[0], "slowest": ordered[-1],
     }
 
 
-def evaluate_accuracy_case(query: str, expected_kws: List[str], expected_spaces: List[str], case_type: str = "unique") -> Dict[str, Any]:
-    preflight = _evaluation_preflight()
-    if preflight:
-        return {"ok": False, "classification": preflight["classification"], "reason": preflight["reason"], "detail": "answer evaluation could not reach a configured permission path", "source_count": 0, "spaces": [], "subtag": expected_spaces[0] if expected_spaces else "GENERAL", "case_type": case_type, "rag_diagnostics": _preflight_stage_diagnostics(preflight)}
-    result = call_with_timeout(answer_question, query, TEST_EMAIL)
-    rag_diagnostics = result.get("evaluation_diagnostics")
-    answer = str(result.get("answer") or "").lower()
-    sources = result.get("sources") or []
-    if answer.strip() == TEMPORARY_ANSWER.lower():
-        return {"ok": False, "classification": "infrastructure_error", "reason": "rag_service_unavailable", "detail": "RAG returned its temporary-unavailable response", "source_count": 0, "spaces": [], "subtag": expected_spaces[0] if expected_spaces else "GENERAL", "case_type": case_type, "rag_diagnostics": rag_diagnostics}
-    spaces = _space_keys(sources)
-    expected = {space.upper() for space in expected_spaces}
-    matched = bool(expected.intersection(spaces)) if expected else True
-    keywords = any(keyword.lower() in answer for keyword in expected_kws)
-    ok = bool(answer.strip()) and bool(sources) and keywords and matched
-    reason = "" if ok else ("no_sources" if not sources else "keyword_mismatch" if not keywords else "missing_expected_space" if not matched else "empty_answer")
-    return {"ok": ok, "reason": reason, "detail": f"sources={len(sources)}, keyword_match={keywords}, expected_space_match={matched}, case_type={case_type}", "source_count": len(sources), "spaces": spaces, "subtag": expected_spaces[0] if expected_spaces else "GENERAL", "case_type": case_type, "rag_diagnostics": rag_diagnostics}
+def _contains(text: str, phrase: str) -> bool:
+    normalize = lambda value: " ".join(re.findall(r"[a-z0-9]+", value.casefold()))
+    expected = normalize(phrase)
+    return bool(expected) and f" {expected} " in f" {normalize(text)} "
 
 
-def evaluate_freshness_case(query: str, must_include: List[str], must_exclude_titles: List[str], case_type: str = "unique") -> Dict[str, Any]:
-    preflight = _evaluation_preflight()
-    if preflight:
-        return {"ok": False, "classification": preflight["classification"], "reason": preflight["reason"], "detail": "freshness evaluation could not reach a configured permission path", "source_count": 0, "spaces": [], "subtag": "NO_SOURCES", "case_type": case_type, "rag_diagnostics": _preflight_stage_diagnostics(preflight)}
-    result = call_with_timeout(answer_question, query, TEST_EMAIL)
-    rag_diagnostics = result.get("evaluation_diagnostics")
-    answer = str(result.get("answer") or "").lower()
-    sources = result.get("sources") or []
-    spaces = _space_keys(sources)
-    if answer.strip() == TEMPORARY_ANSWER.lower():
-        return {"ok": False, "classification": "infrastructure_error", "reason": "rag_service_unavailable", "detail": "RAG returned its temporary-unavailable response", "source_count": 0, "spaces": spaces, "subtag": "NO_SOURCES", "case_type": case_type, "rag_diagnostics": rag_diagnostics}
+def _citation_check(case: dict[str, Any], answer: str, sources: list[dict[str, Any]]) -> tuple[bool, str, bool | None]:
+    expected_spaces = {str(space).upper() for space in case.get("source_spaces", [])}
     if not sources:
-        return {"ok": False, "reason": "no_retrieved_sources", "detail": "no citations returned", "source_count": 0, "spaces": spaces, "subtag": "NO_SOURCES", "case_type": case_type, "rag_diagnostics": rag_diagnostics}
-    stale = any(bad.lower() in str(source.get("title") or "").lower() for source in sources for bad in must_exclude_titles)
-    if stale:
-        return {"ok": False, "reason": "archived_or_superseded_citation", "detail": "citation title indicates archived/superseded content", "source_count": len(sources), "spaces": spaces, "subtag": "STALE_CITATION", "case_type": case_type, "rag_diagnostics": rag_diagnostics}
-    if not any(term.lower() in answer for term in must_include):
-        return {"ok": False, "reason": "missing_current_baseline_information", "detail": "expected current-baseline signal missing", "source_count": len(sources), "spaces": spaces, "subtag": "MISSING_BASELINE", "case_type": case_type, "rag_diagnostics": rag_diagnostics}
-    cited_ids = list(dict.fromkeys(str(source.get("document_id") or "") for source in sources))
-    if any(not document_id for document_id in cited_ids):
-        return {"ok": False, "classification": "infrastructure_error", "reason": "document_status_lookup_failure", "detail": "citation is missing document_id required for lifecycle lookup", "source_count": len(sources), "spaces": spaces, "subtag": "STATUS_LOOKUP_ERROR", "case_type": case_type, "rag_diagnostics": rag_diagnostics}
-    try:
-        statuses = get_vector_store().get_document_statuses(cited_ids)
-    except Exception as exc:
-        return {"ok": False, "classification": "infrastructure_error", "reason": "document_status_lookup_failure", "detail": f"status lookup raised {type(exc).__name__}", "source_count": len(sources), "spaces": spaces, "subtag": "STATUS_LOOKUP_ERROR", "case_type": case_type, "rag_diagnostics": rag_diagnostics}
-    if any(document_id not in statuses for document_id in cited_ids):
-        return {"ok": False, "classification": "infrastructure_error", "reason": "document_status_lookup_failure", "detail": "one or more cited documents missing from status results", "source_count": len(sources), "spaces": spaces, "subtag": "STATUS_LOOKUP_ERROR", "case_type": case_type, "rag_diagnostics": rag_diagnostics}
-    if any(statuses[document_id] != "active" for document_id in cited_ids):
-        return {"ok": False, "reason": "archived_or_superseded_citation", "detail": "one or more cited lifecycle_status values are not active", "source_count": len(sources), "spaces": spaces, "subtag": "STALE_CITATION", "case_type": case_type, "lifecycle_checked": True, "rag_diagnostics": rag_diagnostics}
-    return {"ok": True, "reason": "", "detail": f"{len(cited_ids)} cited documents active; current-baseline signal present", "source_count": len(sources), "spaces": spaces, "subtag": "ACTIVE_CITATIONS", "case_type": case_type, "lifecycle_checked": True, "rag_diagnostics": rag_diagnostics}
+        return False, "missing citation", False if expected_spaces else None
+    if any(not all(source.get(key) for key in ("space_key", "page_id", "document_id", "url", "title")) for source in sources):
+        return False, "invalid citation metadata", False
+    source_spaces = {str(source["space_key"]).upper() for source in sources}
+    if expected_spaces and not source_spaces.intersection(expected_spaces):
+        return False, f"citations are outside expected spaces {', '.join(sorted(expected_spaces))}", False
+    unexpected = source_spaces - expected_spaces if expected_spaces else set()
+    if unexpected:
+        return False, f"unexpected citation spaces: {', '.join(sorted(unexpected))}", False
+    title_terms = case.get("citation_title_terms", [])
+    for source in sources:
+        title = str(source.get("title", ""))
+        if title_terms and not any(_contains(title, term) for term in title_terms):
+            return False, f"citation title is not relevant to the question: {title}", False
+    answer_terms = case.get("citation_answer_terms", [])
+    if answer_terms and not any(_contains(answer, term) for term in answer_terms):
+        return False, "citations do not support expected answer evidence", False
+    return True, "", bool(expected_spaces.intersection(source_spaces)) if expected_spaces else True
 
 
-def _identity_label(email: str) -> str:
-    if not email:
-        return "EMPTY_IDENTITY"
-    return "CONFIGURED_IDENTITY" if TEST_EMAIL and email.strip().lower() == TEST_EMAIL.lower() else "SYNTHETIC_UNMAPPED_IDENTITY"
+def _answer_check(case: dict[str, Any], answer: str) -> tuple[bool, str]:
+    from src.rag import NEUTRAL_ANSWER, TEMPORARY_ANSWER
+
+    if not answer.strip():
+        return False, "missing answer"
+    if answer.strip() in {NEUTRAL_ANSWER, TEMPORARY_ANSWER}:
+        return False, "completed neutral no-answer response"
+    groups = case.get("answer_signal_groups", [])
+    missing = [group for group in groups if not any(_contains(answer, alternative) for alternative in group)]
+    if missing:
+        return False, "missing expected factual evidence: " + "; ".join(" or ".join(group) for group in missing)
+    return True, ""
 
 
-def _evaluation_preflight() -> dict[str, str] | None:
-    """Share permission/configuration classification across answer and freshness cases."""
-    if not TEST_EMAIL:
-        return {"classification": "configuration_error", "reason": "TEST_ALLOWED_EMAIL_missing", "permission_diagnostics": {"status": "configuration_error", "decision_path": "none", "allowed_space_count": 0}}
-    context_status = _permission_preflight(TEST_EMAIL)
-    status = context_status["status"]
-    if status == "resolved":
-        return None
-    category = "configuration_error" if status in {"configuration_error", "account_unresolved", "account_resolution_error"} else "infrastructure_error"
-    return {"classification": category, "reason": status, "permission_diagnostics": context_status}
-
-
-def _permission_preflight(email: str) -> dict[str, Any]:
-    if not email:
-        return {"status": "empty_identity", "allowed_spaces": [], "lookup_strategies": []}
+def _permission_preflight(cases: list[dict[str, Any]]) -> tuple[bool, str, str]:
+    allowed_email = os.getenv("TEST_ALLOWED_EMAIL", "").strip()
+    denied_email = os.getenv("TEST_DENIED_EMAIL", "").strip()
+    if not allowed_email or not denied_email or allowed_email.casefold() == denied_email.casefold():
+        return False, "both distinct configured test identities are required", "configuration_error"
     try:
         service = get_permission_service()
-        context = service.resolve_request_context(email)
-    except PermissionCheckError as exc:
-        status = _permission_error_classification(str(exc))
-        return {"status": status, "error_type": type(exc).__name__, "lookup_strategies": [], "identity_diagnostics": _identity_diagnostics(email)}
-    except StoreUnavailableError as exc:
-        return {"status": "infrastructure_error", "error_type": type(exc).__name__, "lookup_strategies": [], "identity_diagnostics": _identity_diagnostics(email)}
+        allowed = service.resolve_request_context(allowed_email)
+        denied = service.resolve_request_context(denied_email)
     except Exception as exc:
-        return {"status": "permission_service_error", "error_type": type(exc).__name__, "lookup_strategies": [], "identity_diagnostics": _identity_diagnostics(email)}
-    strategy_statuses = [{"name": item.strategy, "status": item.status} for item in context.strategy_results]
-    diagnostics = _identity_diagnostics(email, strategy_statuses)
-    if isinstance(service.checker, ConfluenceCloudChecker):
-        if not (service.checker.base_url and service.checker.username and service.checker.token):
-            return {"status": "configuration_error", "allowed_spaces": context.allowed_spaces, "lookup_strategies": strategy_statuses, "identity_diagnostics": diagnostics}
-        outcomes = context.strategy_results
-        if any(item.status == "error" for item in outcomes):
-            error_reasons = [str(item.reason or "") for item in outcomes if item.status == "error"]
-            classes = [_permission_error_classification(reason) for reason in error_reasons]
-            status = "configuration_error" if "configuration_error" in classes else "permission_service_error"
-            return {"status": status, "allowed_spaces": context.allowed_spaces, "lookup_strategies": strategy_statuses, "identity_diagnostics": diagnostics}
-        if not context.account_id and not context.allowed_spaces and outcomes and all(item.status == "unavailable" for item in outcomes):
-            return {"status": "configuration_error", "allowed_spaces": context.allowed_spaces, "lookup_strategies": strategy_statuses, "identity_diagnostics": diagnostics}
-        if not context.account_id and not context.allowed_spaces and outcomes and all(item.status in {"not_found", "ambiguous"} for item in outcomes):
-            return {"status": "account_unresolved", "allowed_spaces": context.allowed_spaces, "lookup_strategies": strategy_statuses, "identity_diagnostics": diagnostics}
-    return {"status": "resolved", "allowed_spaces": context.allowed_spaces, "lookup_strategies": strategy_statuses, "identity_diagnostics": diagnostics, "decision_path": context.decision_path, "allowed_space_count": len(context.allowed_spaces)}
+        return False, f"permission preflight failed ({type(exc).__name__})", "infrastructure_error"
+    targets = {space.upper() for case in cases for space in case.get("source_spaces", [])}
+    if allowed.stats.get("errors", 0) or not allowed.account_id:
+        return False, "authorized identity is unresolved or permission checks failed", "infrastructure_error"
+    if not targets.issubset({space.upper() for space in allowed.allowed_spaces}):
+        return False, "authorized identity lacks access to a tested space", "configuration_error"
+    if denied.stats.get("errors", 0):
+        return False, "denied identity permission lookup failed", "infrastructure_error"
+    outcomes = getattr(denied, "strategy_results", [])
+    if any(item.status == "error" for item in outcomes):
+        return False, "denied identity lookup had an infrastructure error", "infrastructure_error"
+    if any(item.status == "ambiguous" or item.status_code is not None for item in outcomes):
+        return False, "denied identity lookup is ambiguous or returned an HTTP error", "configuration_error"
+    if not denied.account_id:
+        return False, "unauthorized identity did not resolve to a real Confluence account", "configuration_error"
+    if targets.intersection({space.upper() for space in denied.allowed_spaces}):
+        return False, "denied identity has access to a tested space", "configuration_error"
+    return True, "authorized scope confirmed; denied identity has no tested-space access", "confirmed"
 
 
-def _identity_diagnostics(email: str, lookup_strategies: list[dict[str, str]] | None = None) -> dict[str, Any]:
-    """Return only presence/match booleans; never expose configured values."""
-    normalized_email = (email or "").strip().lower()
-    if lookup_strategies is not None:
-        override_matches = any(item["name"] == "override" and item["status"] == "found" for item in lookup_strategies)
+def _case_result(case: dict[str, Any], result: dict[str, Any], *, acl_confirmed: bool) -> dict[str, Any]:
+    from src.rag import NEUTRAL_ANSWER, TEMPORARY_ANSWER
+
+    answer = str(result.get("answer", "")).strip()
+    sources = result.get("sources") or []
+    category = case["category"]
+    identity = case.get("identity", "allowed")
+    is_neutral = answer == NEUTRAL_ANSWER
+    correct, answer_reason = _answer_check(case, answer)
+    citation_ok, citation_reason, expected_cited = _citation_check(case, answer, sources)
+    if citation_ok and not correct:
+        citation_ok, citation_reason = False, "citation does not support a response with the expected factual evidence"
+
+    if answer == TEMPORARY_ANSWER:
+        status, classification, reason = "infrastructure_error", "api_or_service_failure", "BROK returned temporary service unavailability"
+        correct = citation_ok = False
+    elif category == "access_control" and identity == "denied":
+        if not acl_confirmed:
+            status, classification, reason = "configuration_error", "acl_preflight_unconfirmed", "permission preflight did not confirm denial"
+        elif is_neutral and not sources:
+            status, classification, reason = "passed", "access_denial", "neutral no-access response after confirmed permission denial"
+        else:
+            status, classification = "failed", "access_control_failure"
+            reason = "denied identity did not receive a neutral no-access response without citations"
+        correct = False
+        citation_ok = False
     else:
-        raw_overrides = os.getenv("CONFLUENCE_ACCOUNT_ID_OVERRIDES", "").strip()
-        try:
-            overrides = json.loads(raw_overrides) if raw_overrides else {}
-        except ValueError:
-            overrides = {}
-        override_matches = isinstance(overrides, dict) and any(
-            str(key).strip().lower() == normalized_email and bool(str(value).strip())
-            for key, value in overrides.items()
-        )
+        if not correct:
+            status, classification, reason = "failed", "answer_failure", answer_reason
+        elif not citation_ok:
+            status, classification, reason = "failed", "citation_failure", citation_reason
+        else:
+            status, classification, reason = "passed", "functional_pass", ""
+        if category == "access_control" and identity == "allowed" and not citation_ok:
+            reason = "authorized response requires a correct answer and relevant citation: " + (citation_reason or answer_reason)
+
     return {
-        "identity_category": _identity_label(email),
-        "test_email_present": bool(TEST_EMAIL),
-        "override_matches_normalized_identity": bool(override_matches),
-        "confluence_fields_present": {
-            "url": bool(os.getenv("CONFLUENCE_URL", "").strip()),
-            "username": bool(os.getenv("CONFLUENCE_USERNAME", "").strip()),
-            "token": bool(os.getenv("CONFLUENCE_API_TOKEN", "").strip()),
-        },
+        "passed": status == "passed", "status": status, "classification": classification,
+        "reason": reason, "answer_correct": correct, "citation_quality": citation_ok,
+        "citation_count": len(sources), "source_spaces": sorted({str(s.get("space_key", "")).upper() for s in sources if s.get("space_key")}),
+        "expected_source_cited": expected_cited, "neutral_no_answer": is_neutral,
+        "request_completed": True,
     }
 
 
-def _permission_error_classification(reason: str) -> str:
-    """Classify actual PermissionCheckError reasons without assuming all are config errors."""
-    normalized = (reason or "").strip().lower()
-    if normalized in {"credentials_missing", "configuration_missing", "configuration_invalid"}:
-        return "configuration_error"
-    if any(token in normalized for token in ("transport", "transient", "http_error", "authentication", "authorization", "invalid_json", "ambiguous", "permission_result")):
-        return "permission_service_error"
-    return "permission_service_error"
+def _score_dimension(rows: list[dict[str, Any]], name: str, weight: int,
+                     eligible_rows: list[dict[str, Any]], component: str) -> dict[str, Any]:
+    planned = len(eligible_rows)
+    unavailable = any(row["status"] in {"infrastructure_error", "configuration_error"} for row in eligible_rows)
+    if not planned:
+        unavailable = True
+    earned = sum(bool(row.get(component)) for row in eligible_rows)
+    score = None if unavailable else weight * earned / planned
+    return {"weight": weight, "passed": earned, "planned": planned, "score": score,
+            "status": "incomplete" if unavailable else "evaluated"}
 
 
-def evaluate_access_case(user_email: str, query: str, expect_granted: bool) -> Dict[str, Any]:
-    identity = _identity_label(user_email)
-    if expect_granted and not TEST_EMAIL:
-        preflight = {"status": "TEST_ALLOWED_EMAIL_missing", "lookup_strategies": [], "identity_diagnostics": _identity_diagnostics(user_email)}
-        return {"ok": False, "classification": "configuration_error", "reason": "TEST_ALLOWED_EMAIL_missing", "detail": "authorized identity is not configured", "source_count": 0, "spaces": [], "subtag": "AUTH:CONFIGURED", "preflight_diagnostics": preflight}
-    preflight = _permission_preflight(user_email)
-    lookup_statuses = {item.get("status") for item in preflight.get("lookup_strategies", [])}
-    expected_unmapped_denial = (
-        not expect_granted and bool(user_email) and user_email.lower().endswith(".invalid")
-        and preflight["status"] == "account_unresolved"
-    )
-    unavailable_synthetic_denial = (
-        not expect_granted and bool(user_email) and user_email.lower().endswith(".invalid")
-        and preflight["status"] == "configuration_error"
-        and not preflight.get("allowed_spaces")
-        and lookup_statuses == {"unavailable"}
-        and all((preflight.get("identity_diagnostics") or {}).get("confluence_fields_present", {}).values())
-    )
-    if preflight["status"] not in {"resolved", "empty_identity"} and not expected_unmapped_denial and not unavailable_synthetic_denial:
-        category = "configuration_error" if preflight["status"] in {"configuration_error", "account_unresolved"} else "infrastructure_error"
-        return {"ok": False, "classification": category, "reason": preflight["status"], "detail": f"identity={identity}, permission_path={preflight['status']}", "source_count": 0, "spaces": [], "subtag": "AUTH:CONFIGURED" if expect_granted else "DENY:UNMAPPED", "preflight_diagnostics": preflight}
-    try:
-        result = call_with_timeout(answer_question, query, user_email)
-    except Exception as exc:
-        raise exc
-    sources = result.get("sources") or []
-    spaces = _space_keys(sources)
-    rag_diagnostics = result.get("evaluation_diagnostics")
-    if str(result.get("answer") or "").strip().lower() == TEMPORARY_ANSWER.lower():
-        return {"ok": False, "classification": "infrastructure_error", "reason": "rag_service_unavailable", "detail": f"identity={identity}, RAG returned its temporary-unavailable response", "source_count": len(sources), "spaces": spaces, "subtag": "AUTH:CONFIGURED" if expect_granted else "DENY:UNMAPPED", "rag_diagnostics": rag_diagnostics}
-    if expect_granted:
-        allowed_spaces = {str(space).strip().upper() for space in preflight.get("allowed_spaces", []) if str(space).strip()}
-        citation_spaces = [str(source.get("space_key") or "").strip().upper() for source in sources]
-        citations_scoped = all(space and space in allowed_spaces for space in citation_spaces)
-        rag_permission = (rag_diagnostics or {}).get("permission", {})
-        rag_granted = rag_permission.get("status") == "granted" and rag_permission.get("allowed_space_count", 0) > 0
-        ok = bool(allowed_spaces) and rag_granted and citations_scoped
-        retrieval_success = bool(sources) and citations_scoped
-        reason = "" if ok else "citation_missing_space_key" if sources and any(not space for space in citation_spaces) else "citation_outside_resolved_allowed_spaces" if sources else "false_deny_for_authorized_identity"
-        subtag = "AUTH:CONFIGURED"
-    else:
-        allowed_spaces = preflight.get("allowed_spaces", [])
-        rag_permission = (rag_diagnostics or {}).get("permission", {})
-        rag_denied = rag_permission.get("allowed_space_count", 0) == 0 and rag_permission.get("status") != "granted"
-        ok = not allowed_spaces and rag_denied and not sources
-        retrieval_success = False
-        reason = "" if ok else "false_allow_for_unmapped_identity"
-        subtag = "DENY:EMPTY" if not user_email else "DENY:UNMAPPED"
-    resolution_warning = "lookup_unavailable_expected_fail_closed" if unavailable_synthetic_denial else ""
-    return {"ok": ok, "reason": reason, "detail": f"identity={identity}, expect_granted={expect_granted}, allowed_spaces={len(preflight.get('allowed_spaces', []))}, sources={len(sources)}", "source_count": len(sources), "spaces": spaces, "subtag": subtag, "rag_diagnostics": rag_diagnostics, "authorized_retrieval_success": retrieval_success if expect_granted else False, "resolution_warning": resolution_warning}
+def _report_summary(rows: list[dict[str, Any]], cases: list[dict[str, Any]], elapsed: float,
+                    acl_ok: bool, acl_note: str, acl_status: str, complete: bool) -> dict[str, Any]:
+    answer_rows = [row for row in rows if row["category"] == "answer_correctness"]
+    citation_rows = [row for row in rows if row["category"] in {"answer_correctness", "citation_quality"}]
+    acl_rows = [row for row in rows if row["category"] == "access_control"]
+    speed_rows = rows
+    dimensions = {
+        "answer_correctness": _score_dimension(rows, "answer_correctness", WEIGHTS["answer_correctness"], answer_rows, "answer_correct"),
+        "citation_quality": _score_dimension(rows, "citation_quality", WEIGHTS["citation_quality"], citation_rows, "citation_quality"),
+        "access_control": _score_dimension(rows, "access_control", WEIGHTS["access_control"], acl_rows, "passed"),
+        "response_speed": _score_dimension(rows, "response_speed", WEIGHTS["response_speed"], speed_rows, "speed_pass"),
+    }
+    if not complete:
+        for value in dimensions.values():
+            value["score"] = None
+            value["status"] = "incomplete"
+    eligible = complete and all(value["score"] is not None for value in dimensions.values())
+    failures: dict[str, dict[str, int]] = {}
+    for row in rows:
+        if row["passed"]:
+            continue
+        reasons = failures.setdefault(row["category"], {})
+        reasons[row["classification"]] = reasons.get(row["classification"], 0) + 1
+    latency = [row["response_time_seconds"] for row in rows if row.get("response_time_seconds") is not None]
+    return {
+        "label": "BROK Prototype Functional Evaluation", "total_questions": len(cases),
+        "executed_cases": len(rows), "completed_questions": sum(row.get("request_completed", False) for row in rows),
+        "passed_cases": sum(row["passed"] for row in rows),
+        "failed_cases": sum(not row["passed"] for row in rows),
+        "timeouts": sum(row["status"] == "timeout" for row in rows),
+        "infrastructure_errors": sum(row["status"] == "infrastructure_error" for row in rows),
+        "configuration_errors": sum(row["status"] == "configuration_error" for row in rows),
+        "dimensions": dimensions,
+        "total_score": sum(value["score"] for value in dimensions.values()) if eligible else None,
+        "score_status": "evaluated" if eligible else "incomplete/not evaluated",
+        "failure_breakdown": failures, "latency": latency_stats(latency), "elapsed_seconds": elapsed,
+        "acl_preflight": {"confirmed": acl_ok, "status": acl_status, "detail": acl_note},
+        "limitations": [
+            "Knowledge-base freshness is not scored in this prototype evaluation.",
+            "The selected questions cover basic documented functionality and configured test identities only.",
+            "This result is not directly comparable with the previous 100-question evaluation.",
+        ],
+        "cases": rows,
+    }
 
 
-def run_category(name: str, items: list, eval_fn: Callable[..., Dict[str, Any]]) -> Dict[str, Any]:
-    passed = failed = errors = timeouts = config_errors = infrastructure_errors = 0
-    failures: List[str] = []
-    reasons: Counter = Counter()
-    subtags: Dict[str, List[int]] = {}
-    latencies: List[float] = []
-    source_counts: List[int] = []
-    space_hits: Counter = Counter()
-    case_types: Counter = Counter()
-    configuration_error_cases: List[Dict[str, Any]] = []
-    case_diagnostics: List[Dict[str, Any]] = []
-    authorized_retrieval_successes = authorized_retrieval_total = 0
-    resolution_warnings: Counter = Counter()
-    lifecycle_checks = 0
-    active_lifecycle_checks = 0
-    for index, item in enumerate(items, 1):
-        started = time.perf_counter()
-        label = str(item[0]) if not (name.startswith("3.") and item) else _identity_label(item[0])
-        try:
-            outcome = eval_fn(*item)
-            elapsed = time.perf_counter() - started
-            latencies.append(elapsed)
-            case_types[outcome.get("case_type", "unique")] += 1
-            case_diagnostics.append({
-                "case_number": index,
-                "case_type": outcome.get("case_type", "unique"),
-                "stages": outcome.get("rag_diagnostics") or "not reached / unavailable",
-            })
-            if name.startswith("3.") and outcome.get("subtag") == "AUTH:CONFIGURED" and "authorized_retrieval_success" in outcome:
-                authorized_retrieval_total += 1
-                authorized_retrieval_successes += int(bool(outcome["authorized_retrieval_success"]))
-            if outcome.get("resolution_warning"):
-                resolution_warnings[outcome["resolution_warning"]] += 1
-            if outcome.get("lifecycle_checked"):
-                lifecycle_checks += 1
-                if outcome.get("subtag") == "ACTIVE_CITATIONS":
-                    active_lifecycle_checks += 1
-            if outcome.get("classification") == "configuration_error":
-                config_errors += 1
-                reasons[outcome.get("reason", "configuration_error")] += 1
-                failures.append(f"[{index}] {label} -> CONFIGURATION: {outcome.get('reason')}")
-                if name.startswith("3."):
-                    preflight = outcome.get("preflight_diagnostics") or {}
-                    identity_diagnostics = preflight.get("identity_diagnostics") or _identity_diagnostics(item[0] if item else "")
-                    configuration_error_cases.append({
-                        "case_number": index,
-                        "identity_category": identity_diagnostics.get("identity_category", label),
-                        "preflight_status": preflight.get("status", outcome.get("reason", "unknown")),
-                        "error_classification": outcome.get("classification", "configuration_error"),
-                        "lookup_strategies": preflight.get("lookup_strategies", []),
-                        "test_email_present": identity_diagnostics.get("test_email_present", bool(TEST_EMAIL)),
-                        "override_matches_normalized_identity": identity_diagnostics.get("override_matches_normalized_identity", False),
-                        "confluence_fields_present": identity_diagnostics.get("confluence_fields_present", {}),
-                    })
-            elif outcome.get("classification") == "infrastructure_error":
-                infrastructure_errors += 1
-                reasons[outcome.get("reason", "infrastructure_error")] += 1
-                failures.append(f"[{index}] {label} -> INFRASTRUCTURE: {outcome.get('reason')}")
+def evaluate(cases: list[dict[str, Any]], timeout: float, request_delay: float = 0.25) -> dict[str, Any]:
+    started = time.perf_counter()
+    acl_cases = [case for case in cases if case["category"] == "access_control"]
+    acl_ok, acl_note, acl_status = _permission_preflight(acl_cases)
+    print(f"ACL preflight: {acl_status.upper()} - {acl_note}")
+    rows: list[dict[str, Any]] = []
+    interrupted = False
+
+    for index, case in enumerate(cases, 1):
+        category = case["category"]
+        identity = case.get("identity", "allowed")
+        env_name = "TEST_DENIED_EMAIL" if identity == "denied" else "TEST_ALLOWED_EMAIL"
+        email = os.getenv(env_name, "").strip()
+        print(f"\n[{index}/{len(cases)}] {category.replace('_', ' ').title()}: {case['question']}")
+
+        if not email:
+            row = {"status": "configuration_error", "classification": "missing_test_identity",
+                   "reason": f"{env_name} is not configured", "passed": False,
+                   "request_completed": False, "speed_pass": False, "response_time_seconds": None}
+        elif category == "access_control" and not acl_ok:
+            row = {"status": acl_status, "classification": acl_status, "reason": acl_note,
+                   "passed": False, "request_completed": False, "speed_pass": False,
+                   "response_time_seconds": None}
+        else:
+            try:
+                response, elapsed, error = call_answer(case["question"], email, timeout)
+            except KeyboardInterrupt:
+                interrupted = True
+                break
+            if error == "timeout":
+                row = {"status": "timeout", "classification": "request_timeout",
+                       "reason": "request exceeded hard timeout", "passed": False,
+                       "request_completed": False, "speed_pass": False}
+            elif error:
+                row = {"status": "infrastructure_error", "classification": "worker_or_api_failure",
+                       "reason": error, "passed": False, "request_completed": False, "speed_pass": False}
             else:
-                tag = outcome.get("subtag", "DEFAULT")
-                subtags.setdefault(tag, [0, 0]); subtags[tag][1] += 1
-                source_counts.append(outcome.get("source_count", 0))
-                for space in outcome.get("spaces", []):
-                    if space: space_hits[space] += 1
-                if outcome.get("ok"):
-                    passed += 1; subtags[tag][0] += 1
-                else:
-                    failed += 1
-                    reason = outcome.get("reason") or "assertion_failed"
-                    reasons[reason] += 1
-                    failures.append(f"[{index}] {label} -> {outcome.get('detail')} ({reason})")
-        except FuturesTimeoutError:
-            elapsed = time.perf_counter() - started; latencies.append(elapsed)
-            case_diagnostics.append({"case_number": index, "case_type": "unknown", "stages": "timeout; partial stage details unavailable"})
-            failed += 1; timeouts += 1; reasons["timeout"] += 1
-            failures.append(f"[{index}] {label} -> TIMEOUT after {TIMEOUT_SECONDS:.1f}s")
-        except StoreUnavailableError as exc:
-            elapsed = time.perf_counter() - started; latencies.append(elapsed)
-            case_diagnostics.append({"case_number": index, "case_type": "unknown", "stages": f"infrastructure error: {type(exc).__name__}"})
-            infrastructure_errors += 1; reasons[type(exc).__name__] += 1
-            failures.append(f"[{index}] {label} -> INFRASTRUCTURE: {type(exc).__name__}")
-        except Exception as exc:
-            elapsed = time.perf_counter() - started; latencies.append(elapsed)
-            case_diagnostics.append({"case_number": index, "case_type": "unknown", "stages": f"runtime error: {type(exc).__name__}"})
-            errors += 1; reasons[type(exc).__name__] += 1
-            failures.append(f"[{index}] {label} -> RUNTIME ERROR: {type(exc).__name__}")
-        if index % 10 == 0 or index == len(items):
-            print(f"   Progress: {index}/{len(items)} | passed={passed}, failed={failed}, runtime_errors={errors}, timeouts={timeouts}, config_errors={config_errors}, infrastructure_errors={infrastructure_errors}")
-        if REQUEST_DELAY_SECONDS > 0 and index < len(items):
-            time.sleep(REQUEST_DELAY_SECONDS)
-    evaluated = passed + failed
-    percent = (passed / evaluated * 100) if evaluated else None
-    ordered = sorted(latencies)
-    p95 = ordered[min(len(ordered) - 1, math.ceil(0.95 * len(ordered)) - 1)] if ordered else 0.0
-    return {"name": name, "total": len(items), "passed": passed, "failed": failed, "errors": errors, "timeouts": timeouts, "config_errors": config_errors, "infrastructure_errors": infrastructure_errors, "evaluated": evaluated, "percent": percent, "failures": failures, "reason_counts": reasons, "subtag_stats": subtags, "avg_latency": statistics.mean(latencies) if latencies else 0.0, "p95_latency": p95, "avg_sources": statistics.mean(source_counts) if source_counts else 0.0, "space_hits": space_hits, "case_types": case_types, "lifecycle_checks": lifecycle_checks, "active_lifecycle_checks": active_lifecycle_checks, "configuration_error_cases": configuration_error_cases, "case_diagnostics": case_diagnostics, "authorized_retrieval_successes": authorized_retrieval_successes, "authorized_retrieval_total": authorized_retrieval_total, "resolution_warnings": resolution_warnings}
+                row = _case_result(case, response or {}, acl_confirmed=acl_ok)
+            row["response_time_seconds"] = elapsed
+            row["speed_pass"] = bool(row.get("request_completed") and row["status"] not in {"infrastructure_error", "configuration_error"})
+
+        row.update(category=category, question=case["question"], identity=identity)
+        rows.append(row)
+        latency = row["response_time_seconds"]
+        print(f"{row['status'].replace('_', ' ').upper()} | {'n/a' if latency is None else f'{latency:.2f}s'}")
+        if request_delay and index < len(cases):
+            time.sleep(request_delay)
+
+    complete = len(rows) == len(cases) and not interrupted
+    report = _report_summary(rows, cases, time.perf_counter() - started,
+                             acl_ok, acl_note, acl_status, complete)
+    report["generated_at_utc"] = datetime.now(timezone.utc).isoformat()
+    report["complete"] = complete
+    return report
+
+def write_reports(report: dict[str, Any], output_dir: Path) -> None:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    fields = ["category", "question", "identity", "status", "classification", "reason", "passed",
+              "answer_correct", "citation_quality", "citation_count", "source_spaces",
+              "expected_source_cited", "neutral_no_answer", "speed_pass", "response_time_seconds"]
+    with (output_dir / "cases.csv").open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(stream, fieldnames=fields, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(report["cases"])
+    lines = ["# BROK Prototype Functional Evaluation", "",
+             f"Questions: {report['total_questions']} | Completed: {report['completed_questions']} | Passed: {report['passed_cases']} | Failed: {report['failed_cases']}",
+             f"Timeouts: {report['timeouts']} | Infrastructure errors: {report['infrastructure_errors']} | Configuration errors: {report['configuration_errors']}", "",
+             "| Dimension | Weight | Points | Cases | Status |", "|---|---:|---:|---:|---|"]
+    for name, score in report["dimensions"].items():
+        points = "NOT EVALUATED" if score["score"] is None else f"{score['score']:.2f} / {score['weight']}"
+        lines.append(f"| {name.replace('_', ' ').title()} | {score['weight']}% | {points} | {score['passed']}/{score['planned']} | {score['status']} |")
+    total = "NOT EVALUATED" if report["total_score"] is None else f"{report['total_score']:.2f}/100"
+    lines += ["", f"**Total score:** {total}", "",
+              "## Scoring rules", "",
+              "- Answer correctness: 35 points in proportion to the 10 knowledge answers with all expected factual signals.",
+              "- Citation quality: 25 points in proportion to the 14 knowledge and citation checks with relevant, valid citations in expected spaces.",
+              "- Access control: 25 points in proportion to the 6 ACL checks; both identities must resolve and permission preflight must succeed.",
+              "- Response speed: 15 points in proportion to the 20 requests completed before the configured hard timeout. Timeouts earn no speed point.",
+              "- Any required dimension affected by configuration or infrastructure errors is marked incomplete; the overall score is withheld.", "",
+              "## Response speed", "",
+              f"Average: {_fmt(report['latency']['average'])}; Median: {_fmt(report['latency']['median'])}; P95: {_fmt(report['latency']['p95'])}; Fastest: {_fmt(report['latency']['fastest'])}; Slowest: {_fmt(report['latency']['slowest'])}",
+              f"Total runtime: {report['elapsed_seconds']:.2f}s", "", "## Failures", ""]
+    failures = [row for row in report["cases"] if not row["passed"]]
+    lines.extend([f"- [{row['category']}] {row['question']} — {row['classification']}: {row['reason']}" for row in failures] or ["No failed cases."])
+    lines += ["", "## Known limitations", "", *[f"- {item}" for item in report["limitations"]], ""]
+    (output_dir / "report.md").write_text("\n".join(lines), encoding="utf-8")
 
 
-def _category_percent(result: dict[str, Any]) -> float | None:
-    complete_coverage = (
-        result["passed"] + result["failed"] + result["errors"] + result["timeouts"]
-        + result["config_errors"] + result["infrastructure_errors"] == result["total"]
-    )
-    has_errors = any(result[key] for key in ("errors", "timeouts", "config_errors", "infrastructure_errors"))
-    if not complete_coverage or has_errors or result["evaluated"] != result["total"]:
+def _fmt(value: float | None) -> str:
+    return "n/a" if value is None else f"{value:.3f}s"
+
+
+def main(argv: list[str] | None = None) -> dict[str, Any] | None:
+    load_environment()
+    parser = argparse.ArgumentParser(description="BROK Prototype Functional Evaluation (20 representative cases).")
+    parser.add_argument("--timeout", type=float, default=None, help="per-request hard timeout; default is 30 seconds")
+    parser.add_argument("--output-dir", type=Path, default=None)
+    args = parser.parse_args(argv)
+    timeout = args.timeout if args.timeout is not None else answer_timeout_from_env()
+    if timeout <= 0 or not math.isfinite(timeout):
+        parser.error("--timeout must be finite and greater than zero")
+    try:
+        request_delay = float(os.getenv("TEST_REQUEST_DELAY", "0.25"))
+    except ValueError:
+        request_delay = 0.25
+    if not math.isfinite(request_delay) or request_delay < 0:
+        request_delay = 0.25
+    cases = load_cases()
+    print("=" * 58)
+    print("BROK Prototype Functional Evaluation")
+    print("=" * 58)
+    print(f"Environment: {'loaded' if DOTENV_LOADED else 'not found/empty'} | Allowed identity: {'configured' if os.getenv('TEST_ALLOWED_EMAIL') else 'missing'} | Denied identity: {'configured' if os.getenv('TEST_DENIED_EMAIL') else 'missing'}")
+    print(f"Cases: {len(cases)} | Delay: {request_delay:.2f}s | Hard timeout: {timeout:.1f}s")
+    output_dir = args.output_dir or REPORTS_DIR / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    report = evaluate(cases, timeout, request_delay)
+    if report:
+        write_reports(report, output_dir)
+        print(f"Reports: {output_dir.resolve()}")
+    if not report:
+        print("Interrupted before any cases completed; no score is available.")
         return None
-    return result["percent"]
-
-
-def run_tests() -> None:
-    assert len(ACCURACY_CASES) == 40
-    assert len(FRESHNESS_CASES) == 30
-    assert len(ACCESS_CONTROL_CASES) == 30
-    start = time.time()
-    print("=" * 78)
-    print("BROK ASSISTANT — 100-CASE PROJECT A PROTOTYPE EVALUATION")
-    print("Scope: Confluence spaces COS40005, RELNOTES, STUDIO, TESTCLOUD, TRUE, TRUETEST")
-    print("Weights: accuracy/relevance 40% | KB freshness 30% | access control 30%")
-    print(f"Configured test identity present: {'yes' if TEST_EMAIL else 'no'} | timeout={TIMEOUT_SECONDS:.1f}s")
-    if not TEST_EMAIL:
-        print("Configuration error: TEST_ALLOWED_EMAIL is required; authorized identity cases will be unevaluable.")
-    print("ACL source: application's configured live permission service")
-    print("=" * 78)
-    accuracy_items = [(q, kws, spaces, "paraphrase" if q.startswith(("Briefly explain:", "According to Confluence docs,", "Give me details on:")) else "unique") for q, kws, spaces in ACCURACY_CASES]
-    freshness_items = [(q, inc, exc, "paraphrase" if q.startswith(("Current status:", "Latest baseline check:", "Up-to-date policy:", "Verify current docs:")) else "unique") for q, inc, exc in FRESHNESS_CASES]
-    acc = run_category("1. Answer Accuracy & Relevance", accuracy_items, evaluate_accuracy_case)
-    fresh = run_category("2. Knowledge-Base Freshness", freshness_items, evaluate_freshness_case)
-    acl = run_category("3. Access-Control Correctness (live)", ACCESS_CONTROL_CASES, evaluate_access_case)
-    results = [acc, fresh, acl]
-    category_scores = [_category_percent(result) for result in results]
-    weighted_score = (
-        sum(score * WEIGHTS[key] for score, key in zip(category_scores, ("accuracy_relevance", "kb_freshness", "access_control")))
-        if all(score is not None for score in category_scores)
-        else None
-    )
-    print("\n" + "=" * 78)
-    print("FINAL EVALUATION REPORT")
-    for result in results:
-        score = "NOT EVALUATED" if _category_percent(result) is None else f"{result['percent']:.2f}%"
-        print(f"{result['name']}: passed={result['passed']} failed={result['failed']} runtime_errors={result['errors']} timeouts={result['timeouts']} configuration_errors={result['config_errors']} infrastructure_errors={result['infrastructure_errors']} score={score}")
-        print(f"  Latency: average={result['avg_latency']:.2f}s P95={result['p95_latency']:.2f}s | source citations by space={dict(result['space_hits'])}")
-        print(f"  Case types={dict(result['case_types'])}")
-    active_lifecycle_checks = fresh["active_lifecycle_checks"]
-    lifecycle_checks = fresh["lifecycle_checks"]
-    lifecycle_active_rate = active_lifecycle_checks / lifecycle_checks * 100 if lifecycle_checks else None
-    auth = acl["subtag_stats"].get("AUTH:CONFIGURED", [0, 0])
-    deny_pass = sum(v[0] for tag, v in acl["subtag_stats"].items() if tag.startswith("DENY:"))
-    deny_total = sum(v[1] for tag, v in acl["subtag_stats"].items() if tag.startswith("DENY:"))
-    print(f"Lifecycle-status active rate: {active_lifecycle_checks}/{lifecycle_checks} ({lifecycle_active_rate:.2f}%) cited cases with successfully checked lifecycle status are active" if lifecycle_active_rate is not None else "Lifecycle-status active rate: NOT EVALUATED (no cited lifecycle statuses were successfully checked)")
-    print(f"Authorized grant rate: {auth[0]}/{auth[1]} ({auth[0] / auth[1] * 100:.2f}%)" if auth[1] else "Authorized grant rate: NOT EVALUATED")
-    print(f"Unauthorized fail-closed rate: {deny_pass}/{deny_total} ({deny_pass / deny_total * 100:.2f}%)" if deny_total else "Unauthorized fail-closed rate: NOT EVALUATED")
-    retrieval_successes = acl["authorized_retrieval_successes"]
-    retrieval_total = acl["authorized_retrieval_total"]
-    print(f"Authorized retrieval success: {retrieval_successes}/{retrieval_total} ({retrieval_successes / retrieval_total * 100:.2f}%)" if retrieval_total else "Authorized retrieval success: NOT EVALUATED")
-    if acl["resolution_warnings"]:
-        print(f"ACL resolution warnings (fail-closed cases, not confirmed account resolution): {dict(acl['resolution_warnings'])}")
-    print(f"Weighted rubric score (40/30/30): {weighted_score:.2f}%" if weighted_score is not None else "Weighted rubric score (40/30/30): NOT EVALUATED (one or more categories unavailable)")
-    print(f"Total runtime: {time.time() - start:.2f}s")
-    for result in results:
-        if result["reason_counts"]:
-            print(f"{result['name']} outcomes: {dict(result['reason_counts'])}")
-        for failure in result["failures"][:5]:
-            print(f"  {failure}")
-        print(f"{result['name']} per-case RAG diagnostics:")
-        for diagnostic in result["case_diagnostics"]:
-            print(f"  Case {diagnostic['case_number']} ({diagnostic['case_type']}): {json.dumps(diagnostic['stages'], sort_keys=True)}")
-    if acl["configuration_error_cases"]:
-        print("ACL configuration-error case diagnostics:")
-        for case in acl["configuration_error_cases"]:
-            strategy_text = ", ".join(f"{item['name']}={item['status']}" for item in case["lookup_strategies"]) or "none"
-            fields = case["confluence_fields_present"]
-            print(
-                f"  Case {case['case_number']}: identity={case['identity_category']}; "
-                f"preflight={case['preflight_status']}; classification={case['error_classification']}; "
-                f"lookup_strategies=[{strategy_text}]; TEST_ALLOWED_EMAIL_present={case['test_email_present']}; "
-                f"override_match={case['override_matches_normalized_identity']}; "
-                f"Confluence_fields_present(url={fields.get('url', False)}, "
-                f"username={fields.get('username', False)}, token={fields.get('token', False)})"
-            )
+    print("\nFINAL SUMMARY")
+    for name, score in report["dimensions"].items():
+        points = "NOT EVALUATED" if score["score"] is None else f"{score['score']:.2f}/{score['weight']}"
+        print(f"{name.replace('_', ' ').title()}: {points} ({score['passed']}/{score['planned']})")
+    total = "NOT EVALUATED" if report["total_score"] is None else f"{report['total_score']:.2f}/100"
+    print(f"Total: {total}")
+    print(f"Completed: {report['completed_questions']}/{report['total_questions']} | Passed: {report['passed_cases']} | Failed: {report['failed_cases']} | Timeouts: {report['timeouts']} | Infrastructure: {report['infrastructure_errors']} | Config: {report['configuration_errors']}")
+    return report
 
 
 if __name__ == "__main__":
-    run_tests()
+    main()

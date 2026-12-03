@@ -1,0 +1,21 @@
+category,question,identity,status,classification,reason,passed,answer_correct,citation_quality,citation_count,source_spaces,expected_source_cited,neutral_no_answer,speed_pass,response_time_seconds
+answer_correctness,Who is the industry mentor for COS40005?,allowed,passed,functional_pass,,True,True,True,5,['COS40005'],True,False,True,9.341327599948272
+answer_correctness,Who is the project client for Group 7?,allowed,passed,functional_pass,,True,True,True,5,['COS40005'],True,False,True,7.699347199988551
+answer_correctness,How does Self-Healing work in Katalon Studio?,allowed,passed,functional_pass,,True,True,True,5,"['STUDIO', 'TRUE']",True,False,True,7.327591000008397
+answer_correctness,How does Smart Wait work in Katalon Studio?,allowed,passed,functional_pass,,True,True,True,5,"['STUDIO', 'TRUE']",True,False,True,6.483050599927083
+answer_correctness,What is Time Capsule in Katalon Studio?,allowed,failed,answer_failure,missing expected factual evidence: snapshot or capture or captured state,False,False,False,5,"['STUDIO', 'TRUE']",True,False,True,6.481270999996923
+answer_correctness,How do you use client certificates for API requests in Katalon Studio?,allowed,passed,functional_pass,,True,True,True,5,"['STUDIO', 'TRUE']",True,False,True,6.733866299968213
+answer_correctness,How do dashboards and custom reports work in Katalon True?,allowed,passed,functional_pass,,True,True,True,5,['TRUE'],True,False,True,7.3138010000111535
+answer_correctness,What is AI Briefing in Katalon True?,allowed,failed,answer_failure,missing expected factual evidence: summary or summarize,False,False,False,5,"['STUDIO', 'TRUE']",True,False,True,5.923955200007185
+answer_correctness,How does Katalon TrueTest generate test cases?,allowed,failed,answer_failure,missing expected factual evidence: truetest or true test,False,False,False,5,"['COS40005', 'TRUE']",False,False,True,7.0200272999936715
+answer_correctness,What is Test Gap Analysis in Katalon TrueTest?,allowed,passed,functional_pass,,True,True,True,5,['TRUE'],True,False,True,6.111308099934831
+citation_quality,How does Self-Healing work in Katalon Studio?,allowed,passed,functional_pass,,True,True,True,5,"['STUDIO', 'TRUE']",True,False,True,8.037568599916995
+citation_quality,What is Time Capsule in Katalon Studio?,allowed,failed,answer_failure,missing expected factual evidence: snapshot or capture or captured state,False,False,False,5,"['STUDIO', 'TRUE']",True,False,True,5.825113900005817
+citation_quality,What is AI Briefing in Katalon True?,allowed,failed,answer_failure,missing expected factual evidence: summary or summarize,False,False,False,5,"['STUDIO', 'TRUE']",True,False,True,5.688595499959774
+citation_quality,What is Test Gap Analysis in Katalon TrueTest?,allowed,passed,functional_pass,,True,True,True,5,['TRUE'],True,False,True,6.472394400043413
+access_control,Who is the industry mentor for COS40005?,allowed,configuration_error,configuration_error,unauthorized identity did not resolve to a real Confluence account,False,,,,,,,False,
+access_control,How does Self-Healing work in Katalon Studio?,allowed,configuration_error,configuration_error,unauthorized identity did not resolve to a real Confluence account,False,,,,,,,False,
+access_control,What is AI Briefing in Katalon True?,allowed,configuration_error,configuration_error,unauthorized identity did not resolve to a real Confluence account,False,,,,,,,False,
+access_control,Who is the industry mentor for COS40005?,denied,configuration_error,configuration_error,unauthorized identity did not resolve to a real Confluence account,False,,,,,,,False,
+access_control,How does Self-Healing work in Katalon Studio?,denied,configuration_error,configuration_error,unauthorized identity did not resolve to a real Confluence account,False,,,,,,,False,
+access_control,What is AI Briefing in Katalon True?,denied,configuration_error,configuration_error,unauthorized identity did not resolve to a real Confluence account,False,,,,,,,False,

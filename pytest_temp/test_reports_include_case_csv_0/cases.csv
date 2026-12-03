@@ -1,0 +1,21 @@
+category,question,identity,status,classification,reason,passed,answer_correct,citation_quality,citation_count,source_spaces,expected_source_cited,neutral_no_answer,speed_pass,response_time_seconds
+answer_correctness,Who is the industry mentor for COS40005?,,passed,functional_pass,,True,True,True,,['COS40005'],,,True,0.5
+answer_correctness,Who is the project client for Group 7?,,passed,functional_pass,,True,True,True,,['COS40005'],,,True,0.5
+answer_correctness,How does Self-Healing work in Katalon Studio?,,passed,functional_pass,,True,True,True,,"['STUDIO', 'TRUE']",,,True,0.5
+answer_correctness,How does Smart Wait work in Katalon Studio?,,passed,functional_pass,,True,True,True,,"['STUDIO', 'TRUE']",,,True,0.5
+answer_correctness,What is Time Capsule in Katalon Studio?,,passed,functional_pass,,True,True,True,,"['STUDIO', 'TRUE']",,,True,0.5
+answer_correctness,How do you use client certificates for API requests in Katalon Studio?,,passed,functional_pass,,True,True,True,,"['STUDIO', 'TRUE']",,,True,0.5
+answer_correctness,How do dashboards and custom reports work in Katalon True?,,passed,functional_pass,,True,True,True,,['TRUE'],,,True,0.5
+answer_correctness,What is AI Briefing in Katalon True?,,passed,functional_pass,,True,True,True,,"['STUDIO', 'TRUE']",,,True,0.5
+answer_correctness,How does Katalon TrueTest generate test cases?,,passed,functional_pass,,True,True,True,,['TRUE'],,,True,0.5
+answer_correctness,What is Test Gap Analysis in Katalon TrueTest?,,passed,functional_pass,,True,True,True,,['TRUE'],,,True,0.5
+citation_quality,How does Self-Healing work in Katalon Studio?,,passed,functional_pass,,True,True,True,,"['STUDIO', 'TRUE']",,,True,0.5
+citation_quality,What is Time Capsule in Katalon Studio?,,passed,functional_pass,,True,True,True,,"['STUDIO', 'TRUE']",,,True,0.5
+citation_quality,What is AI Briefing in Katalon True?,,passed,functional_pass,,True,True,True,,"['STUDIO', 'TRUE']",,,True,0.5
+citation_quality,What is Test Gap Analysis in Katalon TrueTest?,,passed,functional_pass,,True,True,True,,['TRUE'],,,True,0.5
+access_control,Who is the industry mentor for COS40005?,allowed,passed,functional_pass,,True,True,True,,['COS40005'],,,True,0.5
+access_control,How does Self-Healing work in Katalon Studio?,allowed,passed,functional_pass,,True,True,True,,"['STUDIO', 'TRUE']",,,True,0.5
+access_control,What is AI Briefing in Katalon True?,allowed,passed,functional_pass,,True,True,True,,"['STUDIO', 'TRUE']",,,True,0.5
+access_control,Who is the industry mentor for COS40005?,denied,passed,functional_pass,,True,True,True,,['COS40005'],,,True,0.5
+access_control,How does Self-Healing work in Katalon Studio?,denied,passed,functional_pass,,True,True,True,,"['STUDIO', 'TRUE']",,,True,0.5
+access_control,What is AI Briefing in Katalon True?,denied,passed,functional_pass,,True,True,True,,"['STUDIO', 'TRUE']",,,True,0.5

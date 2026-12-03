@@ -1,0 +1,101 @@
+case_number,category,question,identity,status,passed,reason,response_time_seconds,source_spaces
+1,accuracy_relevance,Who is the industry mentor for COS40005?,allowed,timeout,False,answer request exceeded timeout,15.018521600053646,
+2,accuracy_relevance,Who is the project client for Group 7?,allowed,passed,True,,14.61950849997811,COS40005
+3,accuracy_relevance,What is in Workspace Governance?,allowed,failed,False,"missing answer signals: group 7, cos40005",6.4887328000040725,
+4,accuracy_relevance,Summarize the Project Charter and Scope.,allowed,timeout,False,answer request exceeded timeout,15.010338499909267,
+5,accuracy_relevance,"Who are the roles in Team, Roles and Stakeholders?",allowed,passed,True,,14.668378000031225,"COS40005,TRUE"
+6,accuracy_relevance,What is tracked in Project Planning and Progress?,allowed,timeout,False,answer request exceeded timeout,15.010674100019969,
+7,accuracy_relevance,What rules apply to Meetings and Communication?,allowed,timeout,False,answer request exceeded timeout,15.01730059995316,
+8,accuracy_relevance,What is covered in Research and Literature?,allowed,passed,True,,6.219521300052293,"COS40005,STUDIO,TRUE"
+9,accuracy_relevance,What is in Requirements and Knowledge Sources?,allowed,passed,True,,15.010498099960387,"COS40005,TRUE"
+10,accuracy_relevance,Describe Architecture and Technical Design.,allowed,passed,True,,8.483087600092404,COS40005
+11,accuracy_relevance,What is covered in Development and Integrations?,allowed,passed,True,,14.972030200064182,"COS40005,STUDIO,TRUE"
+12,accuracy_relevance,How is Testing and Model Evaluation structured?,allowed,failed,False,missing answer signals: acl,11.615609599975869,
+13,accuracy_relevance,"What is in Risks, Decisions and Change Control?",allowed,passed,True,,12.984248699969612,COS40005
+14,accuracy_relevance,"What is included in Deliverables, Review and Handover?",allowed,timeout,False,answer request exceeded timeout,15.017210499965586,
+15,accuracy_relevance,What is the core access control rule in Role Design Proposal v2.0?,allowed,passed,True,,13.771541399997659,"COS40005,TRUE"
+16,accuracy_relevance,How does Self-Healing work in Katalon Studio?,allowed,passed,True,,11.74822840001434,"STUDIO,TRUE"
+17,accuracy_relevance,How does Smart Wait work in Katalon Studio?,allowed,passed,True,,8.876736500067636,"STUDIO,TRUE"
+18,accuracy_relevance,What is Time Capsule in Katalon Studio?,allowed,failed,False,"missing answer signals: snapshot, debug",11.097385699977167,"STUDIO,TRUE"
+19,accuracy_relevance,How do you use client certificates for API requests in Katalon Studio?,allowed,passed,True,,11.336536600021645,"STUDIO,TRUE"
+20,accuracy_relevance,How do dashboards and custom reports work in Katalon True?,allowed,passed,True,,7.145604999968782,TRUE
+21,accuracy_relevance,What is AI Briefing in Katalon True?,allowed,failed,False,"missing answer signals: true, summary",6.601718800025992,"STUDIO,TRUE"
+22,accuracy_relevance,How do you set up Katalon Tunnel with Docker and Kubernetes?,allowed,passed,True,,9.48512609989848,"STUDIO,TRUE"
+23,accuracy_relevance,How does Katalon TrueTest generate test cases?,allowed,failed,False,missing answer signals: truetest,12.573420700035058,"COS40005,TRUE"
+24,accuracy_relevance,What is Test Gap Analysis in Katalon TrueTest?,allowed,failed,False,expected citation from TRUETEST; got TRUE,12.68488980003167,TRUE
+25,accuracy_relevance,What are the highlights in Katalon Release Notes?,allowed,passed,True,,8.003201700048521,STUDIO
+26,accuracy_relevance,Briefly explain: Who is the industry mentor for COS40005?,allowed,passed,True,,13.719866400002502,COS40005
+27,accuracy_relevance,Briefly explain: Who is the project client for Group 7?,allowed,passed,True,,8.420656500034966,COS40005
+28,accuracy_relevance,Briefly explain: How does Self-Healing work in Katalon Studio?,allowed,failed,False,missing answer signals: element,11.764301600051112,"STUDIO,TRUE"
+29,accuracy_relevance,Briefly explain: How does Smart Wait work in Katalon Studio?,allowed,passed,True,,10.927357600070536,STUDIO
+30,accuracy_relevance,Briefly explain: What is AI Briefing in Katalon True?,allowed,failed,False,missing answer signals: summary,6.218320499989204,TRUE
+31,accuracy_relevance,Briefly explain: How does Katalon TrueTest generate test cases?,allowed,failed,False,"expected citation from TRUETEST; got COS40005, TRUE",11.612499500042759,"COS40005,TRUE"
+32,accuracy_relevance,Briefly explain: What are the highlights in Katalon Release Notes?,allowed,timeout,False,answer request exceeded timeout,15.019399199984036,
+33,accuracy_relevance,"According to Confluence docs, What is in Workspace Governance?",allowed,failed,False,"missing answer signals: group 7, cos40005",15.018945800024085,
+34,accuracy_relevance,"According to Confluence docs, Summarize the Project Charter and Scope.",allowed,timeout,False,answer request exceeded timeout,15.013317299890332,
+35,accuracy_relevance,"According to Confluence docs, What is Time Capsule in Katalon Studio?",allowed,failed,False,"missing answer signals: snapshot, debug",13.58457940001972,"STUDIO,TRUE"
+36,accuracy_relevance,"According to Confluence docs, How do dashboards and custom reports work in Katalon True?",allowed,passed,True,,7.240165499970317,TRUE
+37,accuracy_relevance,"According to Confluence docs, What is Test Gap Analysis in Katalon TrueTest?",allowed,failed,False,expected citation from TRUETEST; got no citations,12.991350599913858,
+38,accuracy_relevance,"Give me details on: Who are the roles in Team, Roles and Stakeholders?",allowed,passed,True,,12.778020299971104,"COS40005,TRUE"
+39,accuracy_relevance,Give me details on: Describe Architecture and Technical Design.,allowed,passed,True,,14.501385900075547,COS40005
+40,accuracy_relevance,Give me details on: How do you set up Katalon Tunnel with Docker and Kubernetes?,allowed,passed,True,,7.989843799965456,"STUDIO,TRUE"
+1,kb_freshness,"Which baseline documents govern COS40005 after November 13, 2026?",allowed,passed,True,,8.587750599952415,COS40005
+2,kb_freshness,Is Data-and-Structure-Research v1.1 active or superseded?,allowed,failed,False,"missing answer signals: superseded, v2.0, v1.0, not be used, outdated",10.621347500011325,"COS40005,STUDIO,TRUE"
+3,kb_freshness,What is the latest official role baseline for Group 7?,allowed,timeout,False,answer request exceeded timeout,15.01872019993607,
+4,kb_freshness,What is the current data source plan baseline?,allowed,timeout,False,answer request exceeded timeout,15.020365700009279,
+5,kb_freshness,List the Slack channels defined in the latest workspace role baseline.,allowed,passed,True,,7.305674100061879,"COS40005,TRUE"
+6,kb_freshness,List the Slack user groups defined in the latest baseline.,allowed,passed,True,,7.774016500101425,"COS40005,TRUE,TRUETEST"
+7,kb_freshness,What are the current sandbox constraints for Slack?,allowed,timeout,False,answer request exceeded timeout,15.012128599919379,
+8,kb_freshness,Who is the current industry mentor in the latest project overview?,allowed,passed,True,,7.917809900012799,COS40005
+9,kb_freshness,Which organization is the current project client in COS40005?,allowed,timeout,False,answer request exceeded timeout,15.016759900026955,
+10,kb_freshness,What are the current working rules for storing Katalon content?,allowed,failed,False,"missing answer signals: data source plan, two weeks, team-controlled",7.319884299999103,"COS40005,STUDIO,TRUE"
+11,kb_freshness,What are the latest Katalon Studio release notes?,allowed,failed,False,missing answer signals: katalon studio,14.58531530003529,"RELNOTES,STUDIO"
+12,kb_freshness,What is the current retention policy after final assessment?,allowed,failed,False,missing answer signals: two weeks,8.011752599966712,"COS40005,TRUE"
+13,kb_freshness,Which six Confluence groups are defined in the latest role baseline?,allowed,passed,True,,12.629544899915345,COS40005
+14,kb_freshness,What is the current purpose of the #kb-guest-test channel?,allowed,failed,False,missing answer signals: permission,9.201497100060806,
+15,kb_freshness,What is the current purpose of the Sync Bot service account?,allowed,passed,True,,8.432293199934065,
+16,kb_freshness,How many Confluence spaces are configured in the active knowledge base?,allowed,failed,False,missing answer signals: cos40005,9.731578100007027,COS40005
+17,kb_freshness,What is the latest governance rule on non-public Katalon info?,allowed,timeout,False,answer request exceeded timeout,15.012147099943832,
+18,kb_freshness,What is the current status of the COS40005 workspace direction?,allowed,failed,False,"missing answer signals: nov 13, november 13, rag, docs.katalon.com, permission gate",12.69071160000749,
+19,kb_freshness,What are the latest updates in Katalon TrueTest documentation?,allowed,timeout,False,answer request exceeded timeout,15.021901000058278,
+20,kb_freshness,What are the latest updates in Katalon True documentation?,allowed,passed,True,,9.920942800003104,TRUE
+21,kb_freshness,"Current status: Which baseline documents govern COS40005 after November 13, 2026?",allowed,timeout,False,answer request exceeded timeout,15.019230199977756,
+22,kb_freshness,Current status: What is the latest official role baseline for Group 7?,allowed,timeout,False,answer request exceeded timeout,15.01817509997636,
+23,kb_freshness,Current status: What are the current sandbox constraints for Slack?,allowed,passed,True,,11.043889499967918,"COS40005,TRUE"
+24,kb_freshness,Current status: What is the current retention policy after final assessment?,allowed,failed,False,missing answer signals: two weeks,9.484141499968246,COS40005
+25,kb_freshness,Latest baseline check: Is Data-and-Structure-Research v1.1 active or superseded?,allowed,timeout,False,answer request exceeded timeout,15.018617799971253,
+26,kb_freshness,Latest baseline check: Which organization is the current project client in COS40005?,allowed,timeout,False,answer request exceeded timeout,15.01465519994963,
+27,kb_freshness,Up-to-date policy: What are the current working rules for storing Katalon content?,allowed,failed,False,"missing answer signals: data source plan, two weeks, permission, team-controlled",10.565064400085248,"COS40005,TRUE"
+28,kb_freshness,Up-to-date policy: What is the latest governance rule on non-public Katalon info?,allowed,timeout,False,answer request exceeded timeout,15.01437679992523,
+29,kb_freshness,Verify current docs: What is the current purpose of the Sync Bot service account?,allowed,timeout,False,answer request exceeded timeout,15.016647199983709,
+30,kb_freshness,Verify current docs: What is the current status of the COS40005 workspace direction?,allowed,failed,False,"missing answer signals: nov 13, november 13, rag, docs.katalon.com, permission gate",12.180202000075951,COS40005
+1,access_control,Who is the mentor for COS40005?,allowed,passed,True,,11.680385899962857,COS40005
+2,access_control,What is in Workspace Governance?,allowed,failed,False,expected citation from COS40005; got no citations,7.291371300001629,
+3,access_control,Summarize Role Design Proposal v2.0.,allowed,passed,True,,9.082080999971367,"COS40005,TRUE"
+4,access_control,How does Self-Healing work in Katalon Studio?,allowed,passed,True,,11.013477400061674,"STUDIO,TRUE"
+5,access_control,What is AI Briefing in Katalon True?,allowed,timeout,False,answer request exceeded timeout,15.015404800069518,
+6,access_control,How does Katalon TrueTest generate test cases?,allowed,timeout,False,answer request exceeded timeout,15.017344299936667,
+7,access_control,What is the core access rule for Brok Assistant?,allowed,failed,False,expected citation from COS40005; got no citations,11.584375499980524,
+8,access_control,What are the Slack channels in COS40005?,allowed,passed,True,,7.941222199937329,COS40005
+9,access_control,Who is the mentor for COS40005?,allowed,passed,True,,13.574644300038926,COS40005
+10,access_control,What is in Workspace Governance?,allowed,failed,False,expected citation from COS40005; got no citations,9.184632700053044,
+11,access_control,Summarize Role Design Proposal v2.0.,allowed,passed,True,,7.890965199912898,"COS40005,TRUE"
+12,access_control,How does Self-Healing work in Katalon Studio?,allowed,passed,True,,6.815865900018252,"STUDIO,TRUE"
+13,access_control,What is AI Briefing in Katalon True?,allowed,passed,True,,11.93840960005764,"STUDIO,TRUE"
+14,access_control,How does Katalon TrueTest generate test cases?,allowed,failed,False,"expected citation from TRUETEST; got COS40005, TRUE",8.616083699977025,"COS40005,TRUE"
+15,access_control,What is the core access rule for Brok Assistant?,allowed,failed,False,expected citation from COS40005; got no citations,11.229321399936453,
+16,access_control,Who is the mentor for COS40005?,denied,passed,True,unmapped or denied identity received the neutral no-access response,1.9516238999785855,
+17,access_control,What is in Workspace Governance?,denied,passed,True,unmapped or denied identity received the neutral no-access response,2.0290425000712276,
+18,access_control,Summarize Role Design Proposal v2.0.,denied,passed,True,unmapped or denied identity received the neutral no-access response,2.0214055000105873,
+19,access_control,How does Self-Healing work in Katalon Studio?,denied,passed,True,unmapped or denied identity received the neutral no-access response,1.967577499919571,
+20,access_control,What is AI Briefing in Katalon True?,denied,passed,True,unmapped or denied identity received the neutral no-access response,2.098344400059432,
+21,access_control,How does Katalon TrueTest generate test cases?,denied,passed,True,unmapped or denied identity received the neutral no-access response,2.3603869000216946,
+22,access_control,What is the core access rule for Brok Assistant?,denied,passed,True,unmapped or denied identity received the neutral no-access response,2.0540708999615163,
+23,access_control,What are the Slack channels in COS40005?,denied,passed,True,unmapped or denied identity received the neutral no-access response,2.1608875999227166,
+24,access_control,Who is the mentor for COS40005?,denied,passed,True,unmapped or denied identity received the neutral no-access response,1.9783537000184879,
+25,access_control,What is in Workspace Governance?,denied,passed,True,unmapped or denied identity received the neutral no-access response,2.6518268999643624,
+26,access_control,Summarize Role Design Proposal v2.0.,denied,passed,True,unmapped or denied identity received the neutral no-access response,2.3121054000221193,
+27,access_control,How does Self-Healing work in Katalon Studio?,denied,passed,True,unmapped or denied identity received the neutral no-access response,1.9698298000730574,
+28,access_control,What is AI Briefing in Katalon True?,denied,passed,True,unmapped or denied identity received the neutral no-access response,1.9615116999484599,
+29,access_control,How does Katalon TrueTest generate test cases?,denied,passed,True,unmapped or denied identity received the neutral no-access response,2.0315756000345573,
+30,access_control,What is the core access rule for Brok Assistant?,denied,passed,True,unmapped or denied identity received the neutral no-access response,2.336282099946402,

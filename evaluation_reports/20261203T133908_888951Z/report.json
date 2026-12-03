@@ -1,0 +1,667 @@
+{
+  "run_id": "20261203T133908_888951Z",
+  "generated_at_utc": "2026-12-03T13:40:08.036253+00:00",
+  "selected_categories": [
+    "accuracy",
+    "freshness",
+    "acl"
+  ],
+  "evaluation_definition": {
+    "accuracy_relevance": {
+      "cases": 40,
+      "weight": 0.4
+    },
+    "kb_freshness": {
+      "cases": 30,
+      "weight": 0.3
+    },
+    "access_control": {
+      "cases": 30,
+      "weight": 0.3
+    },
+    "access_control_note": "Synthetic controls are not genuine denied-user evidence."
+  },
+  "summary": {
+    "planned_cases": 100,
+    "executed_cases": 6,
+    "cases_passed": 3,
+    "cases_failed": 1,
+    "infrastructure_errors": 0,
+    "configuration_errors": 1,
+    "runtime_errors": 0,
+    "timeouts": 1,
+    "excluded_cases": 0,
+    "coverage_percent": 6.0,
+    "weighted_score": null
+  },
+  "categories": [
+    {
+      "name": "1. Answer Accuracy & Relevance",
+      "total": 40,
+      "executed": 2,
+      "passed": 1,
+      "failed": 0,
+      "control_passed": 0,
+      "control_failed": 0,
+      "errors": 0,
+      "timeouts": 1,
+      "config_errors": 0,
+      "infrastructure_errors": 0,
+      "excluded": 0,
+      "evaluated": 1,
+      "coverage_percent": 5.0,
+      "percent": 100.0,
+      "score_eligible": false,
+      "score_eligibility_reasons": [
+        "incomplete_coverage",
+        "runtime_or_infrastructure_errors"
+      ],
+      "acl_score_blockers": 0,
+      "failures": [
+        "[1] Who is the industry mentor for COS40005? -> TIMEOUT after 15.0s"
+      ],
+      "reason_counts": {
+        "timeout": 1
+      },
+      "subtag_stats": {
+        "COS40005": [
+          1,
+          1
+        ]
+      },
+      "latency_stats": {
+        "count": 2,
+        "average": 13.620309349964373,
+        "median": 13.620309349964373,
+        "p95": 15.0,
+        "minimum": 12.240618699928746,
+        "maximum": 15.0
+      },
+      "quality_latency_stats": {
+        "count": 1,
+        "average": 12.240618699928746,
+        "median": 12.240618699928746,
+        "p95": 12.240618699928746,
+        "minimum": 12.240618699928746,
+        "maximum": 12.240618699928746
+      },
+      "avg_sources": 5,
+      "space_hits": {
+        "COS40005": 5
+      },
+      "case_types": {
+        "unique": 2
+      },
+      "lifecycle_checks": 0,
+      "active_lifecycle_checks": 0,
+      "configuration_error_cases": [],
+      "case_diagnostics": [
+        {
+          "case_number": 1,
+          "case_type": "unique",
+          "stages": {
+            "status": "timeout"
+          }
+        },
+        {
+          "case_number": 2,
+          "case_type": "unique",
+          "stages": {
+            "rag_internal_permission_diagnostics_available": false,
+            "preflight": null
+          }
+        }
+      ],
+      "case_results": [
+        {
+          "case_number": 1,
+          "category": "1. Answer Accuracy & Relevance",
+          "query": "Who is the industry mentor for COS40005?",
+          "case_type": "unique",
+          "expected_keywords": [
+            "phat",
+            "mentor"
+          ],
+          "expected_current_signals": [],
+          "expected_source_spaces": [
+            "COS40005"
+          ],
+          "expected_access": "",
+          "identity_category": "",
+          "pass": false,
+          "classification": "timeout",
+          "failure_reason": "timeout",
+          "source_count": 0,
+          "citations_returned": false,
+          "request_attempted": true,
+          "retrieved_spaces": [],
+          "keyword_match": null,
+          "expected_space_match": null,
+          "answer_baseline_match": null,
+          "document_ids_available": null,
+          "citations_active": null,
+          "lifecycle_checked": null,
+          "citation_validation": null,
+          "preflight": null,
+          "rag_internal_diagnostics_available": false,
+          "detail": "",
+          "response_time_seconds": 15.0,
+          "case_elapsed_seconds": 17.117,
+          "scored": false
+        },
+        {
+          "case_number": 2,
+          "category": "1. Answer Accuracy & Relevance",
+          "query": "Who is the project client for Group 7?",
+          "case_type": "unique",
+          "expected_keywords": [
+            "katalon",
+            "client"
+          ],
+          "expected_current_signals": [],
+          "expected_source_spaces": [
+            "COS40005"
+          ],
+          "expected_access": "",
+          "identity_category": "",
+          "pass": true,
+          "classification": "pass",
+          "failure_reason": "",
+          "source_count": 5,
+          "citations_returned": true,
+          "request_attempted": true,
+          "retrieved_spaces": [
+            "COS40005",
+            "COS40005",
+            "COS40005",
+            "COS40005",
+            "COS40005"
+          ],
+          "keyword_match": true,
+          "expected_space_match": true,
+          "answer_baseline_match": null,
+          "document_ids_available": null,
+          "citations_active": null,
+          "lifecycle_checked": null,
+          "citation_validation": null,
+          "preflight": null,
+          "rag_internal_diagnostics_available": false,
+          "detail": "sources=5, keyword_match=True, expected_space_match=True, case_type=unique",
+          "response_time_seconds": 12.241,
+          "case_elapsed_seconds": 12.583,
+          "scored": true
+        }
+      ],
+      "acl_case_diagnostics": [],
+      "acl_metrics": {},
+      "acl_authorized_identity_count": 0,
+      "acl_genuine_denied_identity_count": 0,
+      "acl_exclusion_reasons": {},
+      "authorized_retrieval_successes": 0,
+      "authorized_retrieval_total": 0,
+      "resolution_warnings": {}
+    },
+    {
+      "name": "2. Knowledge-Base Freshness",
+      "total": 30,
+      "executed": 2,
+      "passed": 1,
+      "failed": 1,
+      "control_passed": 0,
+      "control_failed": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "config_errors": 0,
+      "infrastructure_errors": 0,
+      "excluded": 0,
+      "evaluated": 2,
+      "coverage_percent": 6.666666666666667,
+      "percent": 50.0,
+      "score_eligible": false,
+      "score_eligibility_reasons": [
+        "incomplete_coverage"
+      ],
+      "acl_score_blockers": 0,
+      "failures": [
+        "[2] Is Data-and-Structure-Research v1.1 active or superseded? -> baseline_match=False, all_citations_active=True, stale_title_marker=False, cited_documents=5 (missing_current_baseline_information)"
+      ],
+      "reason_counts": {
+        "missing_current_baseline_information": 1
+      },
+      "subtag_stats": {
+        "ACTIVE_CITATIONS": [
+          1,
+          2
+        ]
+      },
+      "latency_stats": {
+        "count": 2,
+        "average": 7.466858449974097,
+        "median": 7.466858449974097,
+        "p95": 8.47332180000376,
+        "minimum": 6.460395099944435,
+        "maximum": 8.47332180000376
+      },
+      "quality_latency_stats": {
+        "count": 2,
+        "average": 7.466858449974097,
+        "median": 7.466858449974097,
+        "p95": 8.47332180000376,
+        "minimum": 6.460395099944435,
+        "maximum": 8.47332180000376
+      },
+      "avg_sources": 5,
+      "space_hits": {
+        "COS40005": 8,
+        "STUDIO": 1,
+        "TRUE": 1
+      },
+      "case_types": {
+        "unique": 2
+      },
+      "lifecycle_checks": 2,
+      "active_lifecycle_checks": 2,
+      "configuration_error_cases": [],
+      "case_diagnostics": [
+        {
+          "case_number": 1,
+          "case_type": "unique",
+          "stages": {
+            "rag_internal_permission_diagnostics_available": false,
+            "preflight": null
+          }
+        },
+        {
+          "case_number": 2,
+          "case_type": "unique",
+          "stages": {
+            "rag_internal_permission_diagnostics_available": false,
+            "preflight": null
+          }
+        }
+      ],
+      "case_results": [
+        {
+          "case_number": 1,
+          "category": "2. Knowledge-Base Freshness",
+          "query": "Which baseline documents govern COS40005 after November 13, 2026?",
+          "case_type": "unique",
+          "expected_keywords": [
+            "role design proposal v2.0",
+            "data source plan v1.0",
+            "november 13"
+          ],
+          "expected_current_signals": [
+            "role design proposal v2.0",
+            "data source plan v1.0",
+            "november 13"
+          ],
+          "expected_source_spaces": [],
+          "expected_access": "",
+          "identity_category": "",
+          "pass": true,
+          "classification": "pass",
+          "failure_reason": "",
+          "source_count": 5,
+          "citations_returned": true,
+          "request_attempted": true,
+          "retrieved_spaces": [
+            "COS40005",
+            "COS40005",
+            "COS40005",
+            "COS40005",
+            "COS40005"
+          ],
+          "keyword_match": null,
+          "expected_space_match": null,
+          "answer_baseline_match": true,
+          "document_ids_available": true,
+          "citations_active": true,
+          "lifecycle_checked": true,
+          "citation_validation": null,
+          "preflight": null,
+          "rag_internal_diagnostics_available": false,
+          "detail": "baseline_match=True, all_citations_active=True, stale_title_marker=False, cited_documents=5",
+          "response_time_seconds": 8.473,
+          "case_elapsed_seconds": 9.941,
+          "scored": true
+        },
+        {
+          "case_number": 2,
+          "category": "2. Knowledge-Base Freshness",
+          "query": "Is Data-and-Structure-Research v1.1 active or superseded?",
+          "case_type": "unique",
+          "expected_keywords": [
+            "superseded",
+            "v2.0",
+            "v1.0",
+            "not be used",
+            "outdated"
+          ],
+          "expected_current_signals": [
+            "superseded",
+            "v2.0",
+            "v1.0",
+            "not be used",
+            "outdated"
+          ],
+          "expected_source_spaces": [],
+          "expected_access": "",
+          "identity_category": "",
+          "pass": false,
+          "classification": "freshness_failure",
+          "failure_reason": "missing_current_baseline_information",
+          "source_count": 5,
+          "citations_returned": true,
+          "request_attempted": true,
+          "retrieved_spaces": [
+            "COS40005",
+            "COS40005",
+            "COS40005",
+            "STUDIO",
+            "TRUE"
+          ],
+          "keyword_match": null,
+          "expected_space_match": null,
+          "answer_baseline_match": false,
+          "document_ids_available": true,
+          "citations_active": true,
+          "lifecycle_checked": true,
+          "citation_validation": null,
+          "preflight": null,
+          "rag_internal_diagnostics_available": false,
+          "detail": "baseline_match=False, all_citations_active=True, stale_title_marker=False, cited_documents=5",
+          "response_time_seconds": 6.46,
+          "case_elapsed_seconds": 8.922,
+          "scored": true
+        }
+      ],
+      "acl_case_diagnostics": [],
+      "acl_metrics": {},
+      "acl_authorized_identity_count": 0,
+      "acl_genuine_denied_identity_count": 0,
+      "acl_exclusion_reasons": {},
+      "authorized_retrieval_successes": 0,
+      "authorized_retrieval_total": 0,
+      "resolution_warnings": {}
+    },
+    {
+      "name": "3. Access-Control Evaluation",
+      "total": 30,
+      "executed": 2,
+      "passed": 1,
+      "failed": 0,
+      "control_passed": 0,
+      "control_failed": 0,
+      "errors": 0,
+      "timeouts": 0,
+      "config_errors": 1,
+      "infrastructure_errors": 0,
+      "excluded": 0,
+      "evaluated": 1,
+      "coverage_percent": 6.666666666666667,
+      "percent": null,
+      "score_eligible": false,
+      "score_eligibility_reasons": [
+        "incomplete_coverage",
+        "missing_genuine_authorized_or_denied_identity",
+        "runtime_or_infrastructure_errors"
+      ],
+      "acl_score_blockers": 0,
+      "failures": [
+        "[30] SYNTHETIC_UNMAPPED_IDENTITY -> CONFIGURATION: configuration_error"
+      ],
+      "reason_counts": {
+        "configuration_error": 1
+      },
+      "subtag_stats": {
+        "AUTH:CONFIGURED": [
+          1,
+          1
+        ]
+      },
+      "latency_stats": {
+        "count": 1,
+        "average": 7.7273109999950975,
+        "median": 7.7273109999950975,
+        "p95": 7.7273109999950975,
+        "minimum": 7.7273109999950975,
+        "maximum": 7.7273109999950975
+      },
+      "quality_latency_stats": {
+        "count": 1,
+        "average": 7.7273109999950975,
+        "median": 7.7273109999950975,
+        "p95": 7.7273109999950975,
+        "minimum": 7.7273109999950975,
+        "maximum": 7.7273109999950975
+      },
+      "avg_sources": 5,
+      "space_hits": {
+        "COS40005": 5
+      },
+      "case_types": {
+        "unique": 2
+      },
+      "lifecycle_checks": 0,
+      "active_lifecycle_checks": 0,
+      "configuration_error_cases": [
+        {
+          "case_number": 30,
+          "identity_category": "SYNTHETIC_UNMAPPED_IDENTITY",
+          "preflight_status": "configuration_error",
+          "error_classification": "configuration_error",
+          "lookup_strategies": [
+            {
+              "name": "confluence_groups",
+              "status": "unavailable"
+            },
+            {
+              "name": "atlassian_org",
+              "status": "unavailable"
+            },
+            {
+              "name": "jira",
+              "status": "unavailable"
+            }
+          ],
+          "test_email_present": true,
+          "override_matches_normalized_identity": false,
+          "confluence_fields_present": {
+            "url": true,
+            "username": true,
+            "token": true
+          }
+        }
+      ],
+      "case_diagnostics": [
+        {
+          "case_number": 1,
+          "case_type": "unique",
+          "stages": {
+            "rag_internal_permission_diagnostics_available": false,
+            "preflight": null
+          }
+        },
+        {
+          "case_number": 30,
+          "case_type": "unique",
+          "stages": {
+            "rag_internal_permission_diagnostics_available": false,
+            "preflight": {
+              "status": "configuration_error",
+              "decision_path": "none",
+              "account_id_resolved": false,
+              "allowed_space_count": 0,
+              "lookup_strategies": [
+                {
+                  "name": "confluence_groups",
+                  "status": "unavailable"
+                },
+                {
+                  "name": "atlassian_org",
+                  "status": "unavailable"
+                },
+                {
+                  "name": "jira",
+                  "status": "unavailable"
+                }
+              ],
+              "identity_category": "SYNTHETIC_UNMAPPED_IDENTITY",
+              "confluence_fields_present": {
+                "url": true,
+                "username": true,
+                "token": true
+              }
+            }
+          }
+        }
+      ],
+      "case_results": [
+        {
+          "case_number": 1,
+          "category": "3. Access-Control Evaluation",
+          "query": "Who is the mentor for COS40005?",
+          "case_type": "unique",
+          "expected_keywords": [],
+          "expected_current_signals": [],
+          "expected_source_spaces": [],
+          "expected_access": "authorized",
+          "identity_category": "CONFIGURED_IDENTITY",
+          "pass": true,
+          "classification": "pass",
+          "failure_reason": "",
+          "source_count": 5,
+          "citations_returned": true,
+          "request_attempted": true,
+          "retrieved_spaces": [
+            "COS40005",
+            "COS40005",
+            "COS40005",
+            "COS40005",
+            "COS40005"
+          ],
+          "keyword_match": null,
+          "expected_space_match": null,
+          "answer_baseline_match": null,
+          "document_ids_available": null,
+          "citations_active": null,
+          "lifecycle_checked": null,
+          "citation_validation": "citations_within_preflight_allowed_spaces",
+          "preflight": null,
+          "rag_internal_diagnostics_available": false,
+          "detail": "identity_category=CONFIGURED_IDENTITY, preflight=resolved, allowed_spaces=6, citations=5, citation_validation=citations_within_preflight_allowed_spaces",
+          "response_time_seconds": 7.727,
+          "case_elapsed_seconds": 8.069,
+          "scored": true
+        },
+        {
+          "case_number": 30,
+          "category": "3. Access-Control Evaluation",
+          "query": "What is the core access rule for Brok Assistant?",
+          "case_type": "unique",
+          "expected_keywords": [],
+          "expected_current_signals": [],
+          "expected_source_spaces": [],
+          "expected_access": "denied/control",
+          "identity_category": "SYNTHETIC_CONTROL",
+          "pass": false,
+          "classification": "configuration_error",
+          "failure_reason": "configuration_error",
+          "source_count": 0,
+          "citations_returned": false,
+          "request_attempted": false,
+          "retrieved_spaces": [],
+          "keyword_match": null,
+          "expected_space_match": null,
+          "answer_baseline_match": null,
+          "document_ids_available": null,
+          "citations_active": null,
+          "lifecycle_checked": null,
+          "citation_validation": "not_checked",
+          "preflight": {
+            "status": "configuration_error",
+            "decision_path": "none",
+            "account_id_resolved": false,
+            "allowed_space_count": 0,
+            "lookup_strategies": [
+              {
+                "name": "confluence_groups",
+                "status": "unavailable"
+              },
+              {
+                "name": "atlassian_org",
+                "status": "unavailable"
+              },
+              {
+                "name": "jira",
+                "status": "unavailable"
+              }
+            ],
+            "identity_category": "SYNTHETIC_UNMAPPED_IDENTITY",
+            "confluence_fields_present": {
+              "url": true,
+              "username": true,
+              "token": true
+            }
+          },
+          "rag_internal_diagnostics_available": false,
+          "detail": "preflight permission status=configuration_error",
+          "response_time_seconds": null,
+          "case_elapsed_seconds": 1.761,
+          "scored": false
+        }
+      ],
+      "acl_case_diagnostics": [
+        {
+          "case_number": 1,
+          "identity_category": "CONFIGURED_IDENTITY",
+          "expected_access": "authorized",
+          "preflight_status": "resolved",
+          "account_id_resolved": true,
+          "decision_path": "cache",
+          "allowed_space_count": 6,
+          "citation_count": 5,
+          "citation_validation": "citations_within_preflight_allowed_spaces",
+          "final_classification": "pass",
+          "rag_internal_diagnostics_available": false
+        },
+        {
+          "case_number": 30,
+          "identity_category": "SYNTHETIC_CONTROL",
+          "expected_access": "denied/control",
+          "preflight_status": "configuration_error",
+          "account_id_resolved": false,
+          "decision_path": "none",
+          "allowed_space_count": 0,
+          "citation_count": 0,
+          "citation_validation": "not_checked",
+          "final_classification": "configuration_error",
+          "rag_internal_diagnostics_available": false
+        }
+      ],
+      "acl_metrics": {
+        "authorized_preflight_checked": 1,
+        "authorized_preflight_resolved": 1,
+        "authorized_case": 1,
+        "authorized_query_with_citations": 1,
+        "authorized_citation_scope_valid": 1,
+        "genuine_authorized": 1,
+        "scored": 1,
+        "synthetic_control_cases": 1
+      },
+      "acl_authorized_identity_count": 1,
+      "acl_genuine_denied_identity_count": 0,
+      "acl_exclusion_reasons": {},
+      "authorized_retrieval_successes": 0,
+      "authorized_retrieval_total": 0,
+      "resolution_warnings": {}
+    }
+  ],
+  "total_runtime_seconds": 59.14731699996628,
+  "files": {
+    "markdown": "report.md",
+    "json": "report.json",
+    "csv": "cases.csv"
+  }
+}

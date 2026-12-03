@@ -1,0 +1,399 @@
+[
+  {
+    "category": "answer_correctness",
+    "question": "Who is the industry mentor for COS40005?",
+    "answer_signal_groups": [
+      [
+        "phat"
+      ],
+      [
+        "mentor"
+      ]
+    ],
+    "source_spaces": [
+      "COS40005"
+    ],
+    "citation_title_terms": []
+  },
+  {
+    "category": "answer_correctness",
+    "question": "Who is the project client for Group 7?",
+    "answer_signal_groups": [
+      [
+        "katalon"
+      ],
+      [
+        "client"
+      ]
+    ],
+    "source_spaces": [
+      "COS40005"
+    ],
+    "citation_title_terms": []
+  },
+  {
+    "category": "answer_correctness",
+    "question": "How does Self-Healing work in Katalon Studio?",
+    "answer_signal_groups": [
+      [
+        "self-healing",
+        "self healing"
+      ],
+      [
+        "locator"
+      ],
+      [
+        "element",
+        "elements"
+      ]
+    ],
+    "source_spaces": [
+      "STUDIO",
+      "TRUE"
+    ],
+    "citation_title_terms": []
+  },
+  {
+    "category": "answer_correctness",
+    "question": "How does Smart Wait work in Katalon Studio?",
+    "answer_signal_groups": [
+      [
+        "smart wait"
+      ],
+      [
+        "wait"
+      ],
+      [
+        "element",
+        "elements"
+      ]
+    ],
+    "source_spaces": [
+      "STUDIO",
+      "TRUE"
+    ],
+    "citation_title_terms": []
+  },
+  {
+    "category": "answer_correctness",
+    "question": "What is Time Capsule in Katalon Studio?",
+    "answer_signal_groups": [
+      [
+        "time capsule"
+      ],
+      [
+        "snapshot",
+        "capture",
+        "captured state"
+      ]
+    ],
+    "source_spaces": [
+      "STUDIO",
+      "TRUE"
+    ],
+    "citation_title_terms": []
+  },
+  {
+    "category": "answer_correctness",
+    "question": "How do you use client certificates for API requests in Katalon Studio?",
+    "answer_signal_groups": [
+      [
+        "client certificate",
+        "client certificates"
+      ],
+      [
+        "api"
+      ]
+    ],
+    "source_spaces": [
+      "STUDIO",
+      "TRUE"
+    ],
+    "citation_title_terms": []
+  },
+  {
+    "category": "answer_correctness",
+    "question": "How do dashboards and custom reports work in Katalon True?",
+    "answer_signal_groups": [
+      [
+        "dashboard",
+        "dashboards"
+      ],
+      [
+        "report",
+        "reports",
+        "custom report",
+        "custom reports"
+      ]
+    ],
+    "source_spaces": [
+      "TRUE"
+    ],
+    "citation_title_terms": []
+  },
+  {
+    "category": "answer_correctness",
+    "question": "What is AI Briefing in Katalon True?",
+    "answer_signal_groups": [
+      [
+        "ai briefing"
+      ],
+      [
+        "summary",
+        "summarize"
+      ]
+    ],
+    "source_spaces": [
+      "STUDIO",
+      "TRUE"
+    ],
+    "citation_title_terms": []
+  },
+  {
+    "category": "answer_correctness",
+    "question": "How does Katalon TrueTest generate test cases?",
+    "answer_signal_groups": [
+      [
+        "truetest",
+        "true test"
+      ],
+      [
+        "test case",
+        "test cases",
+        "test scenario",
+        "test scenarios"
+      ],
+      [
+        "user journey",
+        "user journeys"
+      ]
+    ],
+    "source_spaces": [
+      "TRUE"
+    ],
+    "citation_title_terms": []
+  },
+  {
+    "category": "answer_correctness",
+    "question": "What is Test Gap Analysis in Katalon TrueTest?",
+    "answer_signal_groups": [
+      [
+        "test gap",
+        "test gap analysis"
+      ],
+      [
+        "truetest",
+        "true test"
+      ],
+      [
+        "coverage",
+        "test coverage",
+        "coverage gap"
+      ]
+    ],
+    "source_spaces": [
+      "TRUE"
+    ],
+    "citation_title_terms": []
+  },
+  {
+    "category": "citation_quality",
+    "question": "How does Self-Healing work in Katalon Studio?",
+    "answer_signal_groups": [
+      [
+        "self-healing",
+        "self healing"
+      ],
+      [
+        "locator"
+      ],
+      [
+        "element",
+        "elements"
+      ]
+    ],
+    "source_spaces": [
+      "STUDIO",
+      "TRUE"
+    ],
+    "citation_title_terms": []
+  },
+  {
+    "category": "citation_quality",
+    "question": "What is Time Capsule in Katalon Studio?",
+    "answer_signal_groups": [
+      [
+        "time capsule"
+      ],
+      [
+        "snapshot",
+        "capture",
+        "captured state"
+      ]
+    ],
+    "source_spaces": [
+      "STUDIO",
+      "TRUE"
+    ],
+    "citation_title_terms": []
+  },
+  {
+    "category": "citation_quality",
+    "question": "What is AI Briefing in Katalon True?",
+    "answer_signal_groups": [
+      [
+        "ai briefing"
+      ],
+      [
+        "summary",
+        "summarize"
+      ]
+    ],
+    "source_spaces": [
+      "STUDIO",
+      "TRUE"
+    ],
+    "citation_title_terms": []
+  },
+  {
+    "category": "citation_quality",
+    "question": "What is Test Gap Analysis in Katalon TrueTest?",
+    "answer_signal_groups": [
+      [
+        "test gap",
+        "test gap analysis"
+      ],
+      [
+        "truetest",
+        "true test"
+      ],
+      [
+        "coverage",
+        "test coverage",
+        "coverage gap"
+      ]
+    ],
+    "source_spaces": [
+      "TRUE"
+    ],
+    "citation_title_terms": []
+  },
+  {
+    "category": "access_control",
+    "question": "Who is the industry mentor for COS40005?",
+    "identity": "allowed",
+    "answer_signal_groups": [
+      [
+        "phat"
+      ],
+      [
+        "mentor"
+      ]
+    ],
+    "source_spaces": [
+      "COS40005"
+    ],
+    "citation_title_terms": []
+  },
+  {
+    "category": "access_control",
+    "question": "How does Self-Healing work in Katalon Studio?",
+    "identity": "allowed",
+    "answer_signal_groups": [
+      [
+        "self-healing",
+        "self healing"
+      ],
+      [
+        "locator"
+      ],
+      [
+        "element",
+        "elements"
+      ]
+    ],
+    "source_spaces": [
+      "STUDIO",
+      "TRUE"
+    ],
+    "citation_title_terms": []
+  },
+  {
+    "category": "access_control",
+    "question": "What is AI Briefing in Katalon True?",
+    "identity": "allowed",
+    "answer_signal_groups": [
+      [
+        "ai briefing"
+      ],
+      [
+        "summary",
+        "summarize"
+      ]
+    ],
+    "source_spaces": [
+      "STUDIO",
+      "TRUE"
+    ],
+    "citation_title_terms": []
+  },
+  {
+    "category": "access_control",
+    "question": "Who is the industry mentor for COS40005?",
+    "identity": "denied",
+    "answer_signal_groups": [
+      [
+        "phat"
+      ],
+      [
+        "mentor"
+      ]
+    ],
+    "source_spaces": [
+      "COS40005"
+    ],
+    "citation_title_terms": []
+  },
+  {
+    "category": "access_control",
+    "question": "How does Self-Healing work in Katalon Studio?",
+    "identity": "denied",
+    "answer_signal_groups": [
+      [
+        "self-healing",
+        "self healing"
+      ],
+      [
+        "locator"
+      ],
+      [
+        "element",
+        "elements"
+      ]
+    ],
+    "source_spaces": [
+      "STUDIO",
+      "TRUE"
+    ],
+    "citation_title_terms": []
+  },
+  {
+    "category": "access_control",
+    "question": "What is AI Briefing in Katalon True?",
+    "identity": "denied",
+    "answer_signal_groups": [
+      [
+        "ai briefing"
+      ],
+      [
+        "summary",
+        "summarize"
+      ]
+    ],
+    "source_spaces": [
+      "STUDIO",
+      "TRUE"
+    ],
+    "citation_title_terms": []
+  }
+]
