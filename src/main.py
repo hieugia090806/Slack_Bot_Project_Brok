@@ -23,6 +23,7 @@ from uuid import uuid4
 from fastapi import BackgroundTasks, FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from scripts.diagnose_gemini_location import run_location_diagnostics
 from src.confluence_client import ConfluenceClient
 from src.db import StoreUnavailableError, verify_schema
 from src.embedding import EmbeddingUnavailableError, generate_embeddings, is_daily_quota_exhausted, next_daily_quota_reset
@@ -207,6 +208,24 @@ def health_check() -> dict[str, str]:
 def health() -> dict[str, object]:
     """Return fast public health and a boolean database status."""
     return {"status": "healthy", "db_ok": _check_db_health(app)}
+
+
+# Temporary protected diagnostic; remove this route and its Render token after use.
+@app.get("/internal/diagnostics/gemini-location", include_in_schema=False)
+def gemini_location_diagnostic(request: Request):
+    """Run isolated outbound-network and primary-key Gemini probes."""
+    response_headers = {"Cache-Control": "no-store"}
+    expected = os.getenv("DIAGNOSTIC_TOKEN", "")
+    if not expected:
+        return JSONResponse(status_code=404, content={"status": "not_found"}, headers=response_headers)
+    supplied = request.headers.get("X-Diagnostic-Token", "")
+    if not supplied or not hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8")):
+        return JSONResponse(status_code=401, content={"status": "unauthorized"}, headers=response_headers)
+    try:
+        return JSONResponse(content=run_location_diagnostics("primary"), headers=response_headers)
+    except Exception as exc:
+        logger.error("Gemini location diagnostic failed exception_type=%s", type(exc).__name__)
+        return JSONResponse(status_code=503, content={"status": "diagnostic_failed"}, headers=response_headers)
 
 
 @app.post("/slack/events")
