@@ -106,6 +106,24 @@ def _provider_error_text(exc: Exception) -> str:
     return " ".join(part for part in parts if part)
 
 
+def _sanitized_provider_error_text(exc: Exception, batch: list[str]) -> str:
+    """Return bounded provider diagnostics without credentials or submitted text."""
+    message = _provider_error_text(exc)
+    for _, api_key in configured_gemini_keys():
+        if api_key:
+            message = message.replace(api_key, "[redacted]")
+    for text in batch:
+        if text:
+            message = message.replace(text, "[redacted input]")
+    message = re.sub(
+        r"(?i)(authorization|x-goog-api-key|api[_-]?key)\s*[:=]\s*(?:bearer\s+)?[^\s,;]+",
+        r"\1=[redacted]",
+        message,
+    )
+    message = re.sub(r"\s+", " ", message).strip()
+    return message[:240] or "No provider message"
+
+
 def _is_daily_quota_exhausted(exc: Exception) -> bool:
     """Recognize explicit daily quota dimensions, not generic HTTP 429 errors."""
     message = _provider_error_text(exc).lower()
@@ -384,7 +402,11 @@ def _embed_content_for_key(client, batch: list[str], task_type: str, types, key_
             )
         except Exception as exc:
             category = _mark_key_error_locked(key_slot, api_key, exc)
-            logger.warning("Gemini embedding key unavailable slot=%s status=%s category=%s", key_slot, _exception_status(exc), category)
+            logger.warning(
+                "Gemini embedding key unavailable slot=%s status=%s category=%s exception=%s message=%s",
+                key_slot, _exception_status(exc), category, type(exc).__name__,
+                _sanitized_provider_error_text(exc, batch),
+            )
             raise
         state.failures = 0
         if state.unavailable_reason == "temporary":
@@ -487,6 +509,7 @@ def _gemini_vectors(texts: list[str], task_type: str) -> list[list[float]]:
     results: list[list[float]] = []
     for start in range(0, len(texts), EMBEDDING_BATCH_SIZE):
         batch = texts[start:start + EMBEDDING_BATCH_SIZE]
+        attempted_non_retryable: set[str] = set()
         while True:
             available: list[tuple[str, str]] = []
             has_daily_block = False
@@ -504,6 +527,8 @@ def _gemini_vectors(texts: list[str], task_type: str) -> list[list[float]]:
                     if state.unavailable_until > now:
                         has_daily_block = has_daily_block or state.unavailable_reason == "daily_quota"
                         continue
+                    if slot in attempted_non_retryable:
+                        continue
                     available.append((slot, key))
 
             embedded = False
@@ -518,11 +543,15 @@ def _gemini_vectors(texts: list[str], task_type: str) -> list[list[float]]:
                         )
                         clients[slot] = client
                     except Exception as exc:
-                        category = _classify_gemini_error(exc)
                         with _EMBEDDING_LOCK:
                             category = _mark_key_error_locked(slot, key, exc)
+                        logger.warning(
+                            "Gemini embedding key unavailable slot=%s status=%s category=%s exception=%s message=%s",
+                            slot, _exception_status(exc), category, type(exc).__name__,
+                            _sanitized_provider_error_text(exc, batch),
+                        )
                         if category in {"bad_request", "other"}:
-                            raise
+                            attempted_non_retryable.add(slot)
                         has_daily_block = has_daily_block or category == "daily_quota"
                         continue
                 try:
@@ -534,7 +563,7 @@ def _gemini_vectors(texts: list[str], task_type: str) -> list[list[float]]:
                 except Exception as exc:
                     category = _classify_gemini_error(exc)
                     if category in {"bad_request", "other"}:
-                        raise
+                        attempted_non_retryable.add(slot)
                     has_daily_block = has_daily_block or category == "daily_quota"
                     if (
                         slot == "primary"
@@ -587,7 +616,8 @@ def _gemini_vectors(texts: list[str], task_type: str) -> list[list[float]]:
             else:
                 retry_at = datetime.now(timezone.utc) + timedelta(seconds=max(60, int(os.getenv("EMBEDDING_KEY_UNAVAILABLE_RETRY_SECONDS", "3600"))))
             raise EmbeddingUnavailableError(
-                "Gemini embedding keys unavailable", daily_quota_exhausted=has_daily_block,
+                "Gemini embedding service is unavailable for the configured keys",
+                daily_quota_exhausted=has_daily_block,
                 defer_work=True, retry_at=retry_at,
             )
     if len(results) != len(texts):
